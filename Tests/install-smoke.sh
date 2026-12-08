@@ -107,3 +107,7 @@ if env PATH="$mock_bin:$PATH" HOME="$test_home" CLIPLINE_MOCK_ANCHOR="AAAAAAAAAA
     echo "FAIL: ensure-codesign-cert.sh --print-identity should exit nonzero when anchored identity has no keychain" >&2
     exit 1
 fi
+case "$(cat "$root/codesign_anchor_err.txt")" in
+    *"Default login keychain is unavailable while anchored code signing identity AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA is configured."*) ;;
+    *) echo "FAIL: unexpected stderr for anchored identity with missing keychain: $(cat "$root/codesign_anchor_err.txt")" >&2; exit 1 ;;
+esac

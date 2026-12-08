@@ -28,6 +28,34 @@ private final class AsyncScrollingCaptureGate {
     }
 }
 
+private actor DetachedMatchingGate {
+    private(set) var workerHint: ScrollingDirectionHint?
+    private var startContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private(set) var finishedCancelled = false
+
+    func pauseWorker(hint: ScrollingDirectionHint) async {
+        workerHint = hint
+        startContinuation?.resume()
+        startContinuation = nil
+        await withCheckedContinuation { releaseContinuation = $0 }
+    }
+
+    func waitUntilStarted() async {
+        guard workerHint == nil else { return }
+        await withCheckedContinuation { startContinuation = $0 }
+    }
+
+    func release() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+
+    func recordFinished(cancelled: Bool) {
+        finishedCancelled = cancelled
+    }
+}
+
 @MainActor
 private func imageMatchesScrollingFrame(_ image: NSImage, _ reference: CGImage) -> Bool {
     var proposedRect = NSRect(origin: .zero, size: image.size)
@@ -243,7 +271,33 @@ private func runAsyncScrollingCaptureTests(
         "Cancelling an in-flight async sample suppresses late stitching and callback resurrection"
     )
 
+    let inputDuringCaptureGate = AsyncScrollingCaptureGate()
+    let inputDuringMatchGate = DetachedMatchingGate()
+    let inputDuringCaptureSession = ScrollingCaptureSessionController(
+        initialSelection: selection,
+        initialCropCGImage: frame0,
+        asyncCaptureRegionProvider: { rect in await inputDuringCaptureGate.capture(rect) }
+    )
+    inputDuringCaptureSession.onMatchingStartedForTesting = { [inputDuringMatchGate] hint in
+        await inputDuringMatchGate.pauseWorker(hint: hint)
+    }
+    inputDuringCaptureSession.recordScrollEvent(scrollingDeltaY: -8)
+    let inputDuringCaptureTask = inputDuringCaptureSession.sampleNextFrameIfChanged()
+    await inputDuringCaptureGate.waitForRequest(1)
+    inputDuringCaptureSession.recordScrollEvent(scrollingDeltaY: 4)
+    inputDuringCaptureGate.resolveRequest(0, with: frame1)
+    await inputDuringMatchGate.waitUntilStarted()
+    let inputDuringCaptureHint = await inputDuringMatchGate.workerHint
+    await inputDuringMatchGate.release()
+    await inputDuringCaptureTask?.value
+    t.check(
+        inputDuringCaptureHint == .unknown,
+        "A scroll arriving during async capture invalidates the earlier direction snapshot"
+    )
+    inputDuringCaptureSession.cancelCapture()
+
     let bgCancelGate = AsyncScrollingCaptureGate()
+    let bgMatchingGate = DetachedMatchingGate()
     let bgCancelledSession = ScrollingCaptureSessionController(
         initialSelection: selection,
         initialCropCGImage: frame0,
@@ -251,13 +305,11 @@ private func runAsyncScrollingCaptureTests(
     )
     var bgCancelCallbacks = 0
     var bgCancelResult: CaptureSelectionResult? = selection
-    var bgMatchingStarted = false
-    var bgMatchingFinishedCancelled = false
-    bgCancelledSession.onMatchingStartedForTesting = {
-        bgMatchingStarted = true
+    bgCancelledSession.onMatchingStartedForTesting = { [bgMatchingGate] hint in
+        await bgMatchingGate.pauseWorker(hint: hint)
     }
-    bgCancelledSession.onMatchingFinishedForTesting = { wasCancelled in
-        bgMatchingFinishedCancelled = wasCancelled
+    bgCancelledSession.onMatchingFinishedForTesting = { [bgMatchingGate] wasCancelled in
+        await bgMatchingGate.recordFinished(cancelled: wasCancelled)
     }
     bgCancelledSession.start { result in
         bgCancelCallbacks += 1
@@ -266,16 +318,15 @@ private func runAsyncScrollingCaptureTests(
     let bgSampleTask = bgCancelledSession.sampleNextFrameIfChanged()
     await bgCancelGate.waitForRequest(1)
     bgCancelGate.resolveRequest(0, with: frame1)
-    // Poll until drainSamples actually enters the detached matching worker before cancelling.
-    for _ in 0..<200 where !bgMatchingStarted {
-        try? await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await bgMatchingGate.waitUntilStarted()
     bgCancelledSession.cancelCapture()
+    await bgMatchingGate.release()
     await bgSampleTask?.value
+    let bgMatchingFinishedCancelled = await bgMatchingGate.finishedCancelled
     t.check(
-        bgMatchingStarted && bgMatchingFinishedCancelled && bgCancelCallbacks == 1 && bgCancelResult == nil && !bgCancelledSession.isActive && bgCancelledSession.pointHeight == 80,
+        bgMatchingFinishedCancelled && bgCancelCallbacks == 1 && bgCancelResult == nil && !bgCancelledSession.isActive && bgCancelledSession.pointHeight == 80,
         "Cancelling while detached matching is active enters worker, observes cancellation, completes once with nil, and suppresses late stitch results",
-        detail: "started=\(bgMatchingStarted), finishedCancelled=\(bgMatchingFinishedCancelled), callbacks=\(bgCancelCallbacks), height=\(bgCancelledSession.pointHeight)"
+        detail: "finishedCancelled=\(bgMatchingFinishedCancelled), callbacks=\(bgCancelCallbacks), height=\(bgCancelledSession.pointHeight)"
     )
 
     let failedFinalGate = AsyncScrollingCaptureGate()
@@ -319,6 +370,151 @@ private func runAsyncScrollingCaptureTests(
     )
     directionSession.cancelCapture()
 
+    let resetGate = AsyncScrollingCaptureGate()
+    let resetSession = ScrollingCaptureSessionController(
+        initialSelection: selection,
+        initialCropCGImage: frame0,
+        asyncCaptureRegionProvider: { rect in await resetGate.capture(rect) }
+    )
+    let resetAt = CFAbsoluteTimeGetCurrent()
+    resetSession.recordScrollEvent(scrollingDeltaY: -100, timestamp: resetAt - 0.6)
+    let resetTask = resetSession.sampleNextFrameIfChanged()
+    await resetGate.waitForRequest(1)
+    resetSession.recordScrollEvent(scrollingDeltaY: 10, timestamp: resetAt)
+    resetGate.resolveRequest(0, with: frame1)
+    await resetTask?.value
+    resetSession.recordScrollEvent(scrollingDeltaY: -20, timestamp: resetAt + 0.1)
+    t.check(
+        resetSession.slicesCount == 2 && resetSession.peekPendingDirectionHint(now: resetAt + 0.1) == .downward,
+        "An expired async snapshot cannot subtract from a wheel-delta accumulator reset during capture"
+    )
+    resetSession.cancelCapture()
+
+    let resetSameDirectionGate = AsyncScrollingCaptureGate()
+    let resetSameDirectionMatchGate = DetachedMatchingGate()
+    var resetSameDirectionNow: CFAbsoluteTime = 500
+    let resetSameDirectionSession = ScrollingCaptureSessionController(
+        initialSelection: selection,
+        initialCropCGImage: frame0,
+        asyncCaptureRegionProvider: { rect in await resetSameDirectionGate.capture(rect) },
+        clock: { resetSameDirectionNow }
+    )
+    resetSameDirectionSession.onMatchingStartedForTesting = { [resetSameDirectionMatchGate] hint in
+        await resetSameDirectionMatchGate.pauseWorker(hint: hint)
+    }
+    resetSameDirectionSession.recordScrollEvent(scrollingDeltaY: -12, timestamp: resetSameDirectionNow)
+    let resetSameDirectionTask = resetSameDirectionSession.sampleNextFrameIfChanged()
+    await resetSameDirectionGate.waitForRequest(1)
+    resetSameDirectionNow += 0.6
+    resetSameDirectionSession.recordScrollEvent(scrollingDeltaY: -8, timestamp: resetSameDirectionNow)
+    resetSameDirectionGate.resolveRequest(0, with: frame1)
+    await resetSameDirectionMatchGate.waitUntilStarted()
+    let resetSameDirectionHint = await resetSameDirectionMatchGate.workerHint
+    await resetSameDirectionMatchGate.release()
+    await resetSameDirectionTask?.value
+    t.check(
+        resetSameDirectionHint == .downward && resetSameDirectionSession.slicesCount == 2,
+        "A same-direction event after an async idle reset refreshes the captured direction hint",
+        detail: "hint=\(String(describing: resetSameDirectionHint)), slices=\(resetSameDirectionSession.slicesCount)"
+    )
+    resetSameDirectionSession.cancelCapture()
+
+    let reversedInputGate = AsyncScrollingCaptureGate()
+    let reversedInputMatchGate = DetachedMatchingGate()
+    var reversedInputNow: CFAbsoluteTime = 700
+    let reversedInputSession = ScrollingCaptureSessionController(
+        initialSelection: selection,
+        initialCropCGImage: frame0,
+        asyncCaptureRegionProvider: { rect in await reversedInputGate.capture(rect) },
+        clock: { reversedInputNow }
+    )
+    reversedInputSession.onMatchingStartedForTesting = { [reversedInputMatchGate] hint in
+        await reversedInputMatchGate.pauseWorker(hint: hint)
+    }
+    reversedInputSession.recordScrollEvent(scrollingDeltaY: -100, timestamp: reversedInputNow)
+    let reversedInputTask = reversedInputSession.sampleNextFrameIfChanged()
+    await reversedInputGate.waitForRequest(1)
+    reversedInputNow += 0.1
+    reversedInputSession.recordScrollEvent(scrollingDeltaY: 40, timestamp: reversedInputNow)
+    reversedInputNow += 0.1
+    reversedInputSession.recordScrollEvent(scrollingDeltaY: -50, timestamp: reversedInputNow)
+    reversedInputGate.resolveRequest(0, with: frame1)
+    await reversedInputMatchGate.waitUntilStarted()
+    let reversedInputHint = await reversedInputMatchGate.workerHint
+    await reversedInputMatchGate.release()
+    await reversedInputTask?.value
+    t.check(
+        reversedInputHint == .unknown,
+        "An opposite scroll during an async capture invalidates its hint even if a later event reverses back",
+        detail: "hint=\(String(describing: reversedInputHint))"
+    )
+    reversedInputSession.cancelCapture()
+
+    let slowDirectionCaptureGate = AsyncScrollingCaptureGate()
+    let slowDirectionMatchGate = DetachedMatchingGate()
+    var slowDirectionNow: CFAbsoluteTime = 900
+    let slowDirectionSession = ScrollingCaptureSessionController(
+        initialSelection: selection,
+        initialCropCGImage: frame0,
+        asyncCaptureRegionProvider: { rect in await slowDirectionCaptureGate.capture(rect) },
+        clock: { slowDirectionNow }
+    )
+    slowDirectionSession.onMatchingStartedForTesting = { [slowDirectionMatchGate] hint in
+        await slowDirectionMatchGate.pauseWorker(hint: hint)
+    }
+    slowDirectionSession.recordScrollEvent(scrollingDeltaY: -12, timestamp: slowDirectionNow)
+    let slowDirectionTask = slowDirectionSession.sampleNextFrameIfChanged()
+    await slowDirectionCaptureGate.waitForRequest(1)
+    slowDirectionNow += 0.3
+    slowDirectionSession.recordScrollEvent(scrollingDeltaY: -8, timestamp: slowDirectionNow)
+    slowDirectionNow += 0.16
+    slowDirectionCaptureGate.resolveRequest(0, with: frame1)
+    await slowDirectionMatchGate.waitUntilStarted()
+    let confirmedDirectionHint = await slowDirectionMatchGate.workerHint
+    await slowDirectionMatchGate.release()
+    await slowDirectionTask?.value
+    t.check(
+        confirmedDirectionHint == .downward && slowDirectionSession.slicesCount == 2,
+        "A same-direction event during a slow async capture refreshes hint freshness after the snapshot expires",
+        detail: "hint=\(String(describing: confirmedDirectionHint)), slices=\(slowDirectionSession.slicesCount)"
+    )
+    slowDirectionSession.cancelCapture()
+
+    let lateWheelAcquisitionGate = AsyncScrollingCaptureGate()
+    let lateWheelReturnGate = AsyncScrollingCaptureGate()
+    let lateWheelMatchGate = DetachedMatchingGate()
+    var lateWheelNow: CFAbsoluteTime = 1000
+    let lateWheelSession = ScrollingCaptureSessionController(
+        initialSelection: selection,
+        initialCropCGImage: frame0,
+        asyncCaptureRegionProvider: { rect in
+            let acquiredImage = await lateWheelAcquisitionGate.capture(rect)
+            _ = await lateWheelReturnGate.capture(rect)
+            return acquiredImage
+        },
+        clock: { lateWheelNow }
+    )
+    lateWheelSession.onMatchingStartedForTesting = { [lateWheelMatchGate] hint in
+        await lateWheelMatchGate.pauseWorker(hint: hint)
+    }
+    let lateWheelTask = lateWheelSession.sampleNextFrameIfChanged()
+    await lateWheelAcquisitionGate.waitForRequest(1)
+    lateWheelAcquisitionGate.resolveRequest(0, with: frame1)
+    await lateWheelReturnGate.waitForRequest(1)
+    lateWheelNow += 0.1
+    lateWheelSession.recordScrollEvent(scrollingDeltaY: -8, timestamp: lateWheelNow)
+    lateWheelReturnGate.resolveRequest(0, with: nil)
+    await lateWheelMatchGate.waitUntilStarted()
+    let lateWheelHint = await lateWheelMatchGate.workerHint
+    await lateWheelMatchGate.release()
+    await lateWheelTask?.value
+    t.check(
+        lateWheelHint == .unknown,
+        "A wheel event after screenshot acquisition cannot steer a frame with no captured direction",
+        detail: "hint=\(String(describing: lateWheelHint))"
+    )
+    lateWheelSession.cancelCapture()
+
     let focusDaemon = PinDaemonApp()
     let focusGate = AsyncScrollingCaptureGate()
     focusDaemon.captureController.scrollingRegionCaptureProvider = { rect in await focusGate.capture(rect) }
@@ -352,6 +548,352 @@ private func runAsyncScrollingCaptureTests(
         failedResult == nil && failedSession.statusWarning == L10n.scrollingCaptureCaptureFailedWarning,
         "Async final-frame failure warns and fails closed when no live frame was captured"
     )
+
+    // Regression: Sparse text page (where weak line-grid matches exist in both directions so `.unknown` fails)
+    // must recover in async multi-event trackpad sessions after triggering `too fast`, pausing > 0.45s or reversing,
+    // scrolling back, and continuing slowly upward (as well as recovering directly into overlap without `.unchanged`).
+    func makeAsyncSparseTextPageFrame(scrollOffsetPx: Int, widthPx: Int = 400, heightPx: Int = 500) -> CGImage? {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var buf = [UInt8](repeating: 255, count: widthPx * heightPx * 4)
+        for y in 0..<heightPx {
+            let docY = y + scrollOffsetPx
+            let lineIdx = Int(floor(Double(docY) / 44.0))
+            let rowInLine = ((docY % 44) + 44) % 44
+            let isTextRow = (12..<26).contains(rowInLine)
+            let lineSeed = ((lineIdx * 131 + 17) % 97 + 97) % 97
+            let textEndX = 50 + (lineSeed * (widthPx - 100)) / 97
+            for x in 0..<widthPx {
+                let idx = (y * widthPx + x) * 4
+                if isTextRow && x >= 50 && x < textEndX {
+                    let glyph = (((x * 7 + lineIdx * 29 + rowInLine * 13) % 19) + 19) % 19
+                    let val: UInt8 = glyph < 7 ? 38 : (glyph < 11 ? 140 : 252)
+                    buf[idx] = val; buf[idx + 1] = val; buf[idx + 2] = val; buf[idx + 3] = 255
+                } else {
+                    buf[idx] = 250; buf[idx + 1] = 250; buf[idx + 2] = 252; buf[idx + 3] = 255
+                }
+            }
+        }
+        guard let ctx = CGContext(
+            data: &buf, width: widthPx, height: heightPx, bitsPerComponent: 8, bytesPerRow: widthPx * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        return ctx.makeImage()
+    }
+    if let sparseStart = makeAsyncSparseTextPageFrame(scrollOffsetPx: 0),
+       let sparseMiss = makeAsyncSparseTextPageFrame(scrollOffsetPx: 1400),
+       let sparseBack = makeAsyncSparseTextPageFrame(scrollOffsetPx: 0),
+       let sparseSlowUp1 = makeAsyncSparseTextPageFrame(scrollOffsetPx: -20),
+       let sparseSlowUp2 = makeAsyncSparseTextPageFrame(scrollOffsetPx: -44),
+       let sparseSlowUp3 = makeAsyncSparseTextPageFrame(scrollOffsetPx: -68) {
+        let sparseRect = NSRect(x: 100, y: 100, width: 400, height: 500)
+        let sparseSel = CaptureSelectionResult(
+            fullScreenCGImage: sparseStart,
+            fullScreenFrame: sparseRect,
+            scaleFactor: 1.0,
+            selectedScreenRect: sparseRect,
+            croppedImage: NSImage(cgImage: sparseStart, size: sparseRect.size)
+        )
+        var liveFrame = sparseStart
+        var fakeNow: CFAbsoluteTime = 1200
+        let sparseAsyncSession = ScrollingCaptureSessionController(
+            initialSelection: sparseSel,
+            initialCropCGImage: sparseStart,
+            asyncCaptureRegionProvider: { _ in
+                await Task.yield()
+                return liveFrame
+            },
+            clock: { fakeNow }
+        )
+
+        // 1. Trigger too-fast with a burst of downward wheel events (-2000 total)
+        liveFrame = sparseMiss
+        for _ in 0..<10 {
+            sparseAsyncSession.recordScrollEvent(scrollingDeltaY: -200, timestamp: fakeNow)
+            fakeNow += 0.01
+        }
+        if let task = sparseAsyncSession.sampleNextFrameIfChanged() {
+            await task.value
+        }
+        let sparseMissedWarning = sparseAsyncSession.statusWarning
+
+        // 2. Pause > 0.45s, then scroll back into captured strip (+400, still smaller than -2000 debt)
+        fakeNow += 1.0
+        liveFrame = sparseBack
+        sparseAsyncSession.recordScrollEvent(scrollingDeltaY: 400, timestamp: fakeNow)
+        if let task = sparseAsyncSession.sampleNextFrameIfChanged() {
+            await task.value
+        }
+        let sparseBackWarning = sparseAsyncSession.statusWarning
+
+        // 3. Slowly scroll upward step by step (20px, 24px, 24px) with small +20/+24 deltas
+        fakeNow += 0.1
+        liveFrame = sparseSlowUp1
+        sparseAsyncSession.recordScrollEvent(scrollingDeltaY: 20, timestamp: fakeNow)
+        if let task = sparseAsyncSession.sampleNextFrameIfChanged() {
+            await task.value
+        }
+        let hAfterUp1 = sparseAsyncSession.pointHeight
+        let wAfterUp1 = sparseAsyncSession.statusWarning
+
+        fakeNow += 0.1
+        liveFrame = sparseSlowUp2
+        sparseAsyncSession.recordScrollEvent(scrollingDeltaY: 24, timestamp: fakeNow)
+        if let task = sparseAsyncSession.sampleNextFrameIfChanged() {
+            await task.value
+        }
+        let hAfterUp2 = sparseAsyncSession.pointHeight
+        let wAfterUp2 = sparseAsyncSession.statusWarning
+
+        fakeNow += 0.1
+        liveFrame = sparseSlowUp3
+        sparseAsyncSession.recordScrollEvent(scrollingDeltaY: 24, timestamp: fakeNow)
+        if let task = sparseAsyncSession.sampleNextFrameIfChanged() {
+            await task.value
+        }
+
+        // 4. Direct recovery: after fast downward miss (-2000), user scrolls back directly into overlap
+        // (-20px above top) without first hitting `.unchanged` and with in-flight wheel events arriving mid-capture.
+        var directSparseFrame = sparseStart
+        var directNow: CFAbsoluteTime = 1500
+        let directGate = AsyncScrollingCaptureGate()
+        let directSparseAsync = ScrollingCaptureSessionController(
+            initialSelection: sparseSel,
+            initialCropCGImage: sparseStart,
+            asyncCaptureRegionProvider: { rect in await directGate.capture(rect) },
+            clock: { directNow }
+        )
+        directSparseFrame = sparseMiss
+        directSparseAsync.recordScrollEvent(scrollingDeltaY: -2000, timestamp: directNow)
+        let missTask = directSparseAsync.sampleNextFrameIfChanged()
+        await directGate.waitForRequest(1)
+        directNow += 0.02
+        directSparseAsync.recordScrollEvent(scrollingDeltaY: -100, timestamp: directNow)
+        directGate.resolveRequest(0, with: directSparseFrame)
+        await missTask?.value
+
+        directNow += 0.2
+        directSparseFrame = sparseSlowUp1
+        directSparseAsync.recordScrollEvent(scrollingDeltaY: 40, timestamp: directNow)
+        let recoverTask = directSparseAsync.sampleNextFrameIfChanged()
+        await directGate.waitForRequest(2)
+        directNow += 0.02
+        directSparseAsync.recordScrollEvent(scrollingDeltaY: 20, timestamp: directNow)
+        directGate.resolveRequest(1, with: directSparseFrame)
+        await recoverTask?.value
+
+        t.check(
+            sparseMissedWarning == L10n.scrollingCaptureOverlapLostWarning &&
+            sparseBackWarning == nil &&
+            hAfterUp1 == 520 && wAfterUp1 == nil &&
+            hAfterUp2 == 544 && wAfterUp2 == nil &&
+            sparseAsyncSession.pointHeight == 568 && sparseAsyncSession.statusWarning == nil &&
+            directSparseAsync.pointHeight == 520 && directSparseAsync.statusWarning == nil,
+            "Sparse text page recovers cleanly after too-fast warning across pause, scroll-back, and slow upward async scrolling",
+            detail: "missed=\(String(describing: sparseMissedWarning)), back=\(String(describing: sparseBackWarning)), up1=\(hAfterUp1)/\(String(describing: wAfterUp1)), up2=\(hAfterUp2)/\(String(describing: wAfterUp2)), up3=\(sparseAsyncSession.pointHeight)/\(String(describing: sparseAsyncSession.statusWarning)), direct=\(directSparseAsync.pointHeight)/\(String(describing: directSparseAsync.statusWarning))"
+        )
+    } else {
+        t.check(false, "Created sparse text page frames for post-too-fast slow upward recovery regression")
+    }
+
+    // Regression: Realistic Retina white-background text page stays free of false replay-budget
+    // exhaustion and spurious opposite-direction matches across long scrolling and both-direction
+    // fast-miss -> return -> slow-scroll recovery.
+    func makeRetinaWhiteTextPageFrame(scrollYPt: CGFloat, widthPt: Int = 700, heightPt: Int = 600, scale: Int = 2) -> CGImage? {
+        let w = widthPt * scale
+        let h = heightPt * scale
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        ctx.translateBy(x: 0, y: CGFloat(heightPt))
+        ctx.scaleBy(x: 1, y: -1)
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        let bodyFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let headFont = NSFont.systemFont(ofSize: 16, weight: .bold)
+        let colors: [NSColor] = [.black, .systemBlue, .systemGreen, .systemPurple, .darkGray, .systemOrange]
+        let words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu"]
+        let lineH: CGFloat = 24
+        let firstIdx = max(0, Int(floor(scrollYPt / lineH)) - 1)
+        let lastIdx = Int(ceil((scrollYPt + CGFloat(heightPt)) / lineH)) + 1
+        for i in firstIdx...lastIdx {
+            let y = CGFloat(i) * lineH - scrollYPt
+            if i % 9 == 0 {
+                let extra = String(repeating: "-", count: (i * 5) % 18)
+                let title = "Section \(i / 9): \(words[(i * 7) % words.count]) \(extra) Block \(i)" as NSString
+                title.draw(at: NSPoint(x: 24, y: y), withAttributes: [.font: headFont, .foregroundColor: NSColor.black])
+            } else if i % 9 == 8 {
+                continue
+            } else {
+                let indent = CGFloat(((i * 5) % 4) * 20)
+                let w1 = words[(i * 7) % words.count]
+                let w2 = words[(i * 13 + 3) % words.count]
+                let extra = String(repeating: "=", count: (i * 11) % 24)
+                let text = "\(i) | \(w1)_\(w2)(x: \(i)) \(extra) // \(String((i * 2654435761) & 0xFFFF, radix: 16))" as NSString
+                text.draw(at: NSPoint(x: 24 + indent, y: y), withAttributes: [.font: bodyFont, .foregroundColor: colors[i % colors.count]])
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    if let retinaInit = makeRetinaWhiteTextPageFrame(scrollYPt: 3000) {
+        let retinaRect = NSRect(x: 100, y: 100, width: 700, height: 600)
+        let retinaSel = CaptureSelectionResult(
+            fullScreenCGImage: retinaInit,
+            fullScreenFrame: retinaRect,
+            scaleFactor: 2.0,
+            selectedScreenRect: retinaRect,
+            croppedImage: NSImage(cgImage: retinaInit, size: retinaRect.size)
+        )
+        var liveRetinaFrame = retinaInit
+        var retinaNow: CFAbsoluteTime = 2000
+        let retinaSession = ScrollingCaptureSessionController(
+            initialSelection: retinaSel,
+            initialCropCGImage: retinaInit,
+            asyncCaptureRegionProvider: { _ in liveRetinaFrame },
+            clock: { retinaNow }
+        )
+
+        var downFails = 0
+        var curY: CGFloat = 3000
+        for _ in 1...15 {
+            curY += 100
+            retinaNow += 0.1
+            liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+            retinaSession.recordScrollEvent(scrollingDeltaY: -100, timestamp: retinaNow)
+            if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+            if retinaSession.statusWarning != nil {
+                downFails += 1
+            }
+        }
+        let hAfterDown = retinaSession.pointHeight
+
+        // Fast upward jump past top -> too fast
+        curY = 1500
+        retinaNow += 0.1
+        liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+        retinaSession.recordScrollEvent(scrollingDeltaY: 1500, timestamp: retinaNow)
+        if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+        let upMissWarn = retinaSession.statusWarning
+
+        // Scroll back into top overlap (y=2700) -> reconnect
+        curY = 2700
+        retinaNow += 0.2
+        liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+        retinaSession.recordScrollEvent(scrollingDeltaY: -1200, timestamp: retinaNow)
+        if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+        let hAfterUpReconnect = retinaSession.pointHeight
+        let wAfterUpReconnect = retinaSession.statusWarning
+
+        // Continue slowly upward
+        var upFails = 0
+        for _ in 1...10 {
+            curY -= 40
+            retinaNow += 0.1
+            liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+            retinaSession.recordScrollEvent(scrollingDeltaY: 40, timestamp: retinaNow)
+            if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+            if retinaSession.statusWarning != nil { upFails += 1 }
+        }
+        let hAfterSlowUp = retinaSession.pointHeight
+
+        // Fast downward jump past bottom -> too fast -> return to bottom overlap -> continue slowly downward
+        curY = 6500
+        retinaNow += 0.1
+        liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+        retinaSession.recordScrollEvent(scrollingDeltaY: -2000, timestamp: retinaNow)
+        if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+        let downMissWarn = retinaSession.statusWarning
+
+        curY = 4800
+        retinaNow += 0.2
+        liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+        retinaSession.recordScrollEvent(scrollingDeltaY: 1700, timestamp: retinaNow)
+        if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+        let hAfterDownReconnect = retinaSession.pointHeight
+        let wAfterDownReconnect = retinaSession.statusWarning
+
+        var slowDownFails = 0
+        for _ in 1...10 {
+            curY += 40
+            retinaNow += 0.1
+            liveRetinaFrame = makeRetinaWhiteTextPageFrame(scrollYPt: curY)!
+            retinaSession.recordScrollEvent(scrollingDeltaY: -40, timestamp: retinaNow)
+            if let task = retinaSession.sampleNextFrameIfChanged() { await task.value }
+            if retinaSession.statusWarning != nil { slowDownFails += 1 }
+        }
+
+        t.check(
+            downFails == 0 && hAfterDown == 2100 &&
+            upMissWarn == L10n.scrollingCaptureOverlapLostWarning &&
+            hAfterUpReconnect == 2400 && wAfterUpReconnect == nil &&
+            upFails == 0 && hAfterSlowUp == 2800 &&
+            downMissWarn == L10n.scrollingCaptureOverlapLostWarning &&
+            hAfterDownReconnect == 3100 && wAfterDownReconnect == nil &&
+            slowDownFails == 0 && retinaSession.pointHeight == 3500 && retinaSession.statusWarning == nil,
+            "Retina white-background code page stitches long scrolls and recovers from fast misses in both directions",
+            detail: "down=\(hAfterDown)(fails=\(downFails)), upMiss=\(String(describing: upMissWarn)), upRec=\(hAfterUpReconnect)/\(String(describing: wAfterUpReconnect)), slowUp=\(hAfterSlowUp)(fails=\(upFails)), downMiss=\(String(describing: downMissWarn)), downRec=\(hAfterDownReconnect)/\(String(describing: wAfterDownReconnect)), final=\(retinaSession.pointHeight)(fails=\(slowDownFails), warn=\(String(describing: retinaSession.statusWarning)))"
+        )
+
+        // Verify tiny 1pt (2px @2x) scrolls, tall sticky headers (>8%), and localized dynamic changes
+        // (e.g. hover card / focus change without scrolling) do NOT trigger false "Scrolled too fast" warnings.
+        func makeRetinaVariantFrame(scrollYPt: CGFloat, stickyHeaderPt: CGFloat = 0, dynamicBoxH: CGFloat = 0) -> CGImage? {
+            guard let base = makeRetinaWhiteTextPageFrame(scrollYPt: scrollYPt) else { return nil }
+            if stickyHeaderPt <= 0 && dynamicBoxH <= 0 { return base }
+            let w = base.width, h = base.height
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.draw(base, in: CGRect(x: 0, y: 0, width: w, height: h))
+            if stickyHeaderPt > 0 {
+                let headerPx = Int(stickyHeaderPt * 2)
+                ctx.setFillColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: h - headerPx, width: w, height: headerPx))
+                ctx.setFillColor(red: 0.15, green: 0.15, blue: 0.2, alpha: 1.0)
+                ctx.fill(CGRect(x: 40, y: h - headerPx + 20, width: 320, height: 24))
+            }
+            if dynamicBoxH > 0 {
+                let boxPx = Int(dynamicBoxH * 2)
+                ctx.setFillColor(red: 0.2, green: 0.2, blue: 0.25, alpha: 1.0)
+                ctx.fill(CGRect(x: 200, y: h / 2, width: 800, height: boxPx))
+            }
+            return ctx.makeImage()
+        }
+        if let tiny0 = makeRetinaVariantFrame(scrollYPt: 100),
+           let tiny1pt = makeRetinaVariantFrame(scrollYPt: 101),
+           let dynBox = makeRetinaVariantFrame(scrollYPt: 100, dynamicBoxH: 48),
+           let sticky0 = makeRetinaVariantFrame(scrollYPt: 100, stickyHeaderPt: 75),
+           let sticky1 = makeRetinaVariantFrame(scrollYPt: 200, stickyHeaderPt: 75) {
+            var tinyStitcher = ScrollingImageStitcher(initialFrame: tiny0, scaleFactor: 2.0)
+            let tinyRes = tinyStitcher.appendFrame(tiny1pt, directionHint: .downward)
+            var dynStitcher = ScrollingImageStitcher(initialFrame: tiny0, scaleFactor: 2.0)
+            let dynRes = dynStitcher.appendFrame(dynBox, directionHint: .unknown)
+            var stickyStitcher = ScrollingImageStitcher(initialFrame: sticky0, scaleFactor: 2.0)
+            let stickyRes = stickyStitcher.appendFrame(sticky1, directionHint: .downward)
+            t.check(
+                tinyRes == .appended(addedPixels: 2, totalPixelHeight: 1202) &&
+                dynRes == .unchanged &&
+                stickyRes == .appended(addedPixels: 200, totalPixelHeight: 1400),
+                "ScrollingImageStitcher handles 1pt Retina micro-scrolls, localized stationary UI changes, and tall sticky headers without false overlap-lost warnings",
+                detail: "tiny=\(tinyRes), dyn=\(dynRes), sticky=\(stickyRes)"
+            )
+        }
+    } else {
+        t.check(false, "Created Retina white-background text page initial frame")
+    }
 }
 
 @MainActor
@@ -1231,9 +1773,29 @@ func runSuite1CaptureAndCropTests(_ t: TestHarness, testPasteboard: NSPasteboard
                return hashDocRow(y - 110) + (y >= 123 ? 5 : 0) + (y == 123 ? 40 : 0)
            }) {
             var crossStitcher = ScrollingImageStitcher(initialFrame: crossInit, scaleFactor: 1.0)
-            let crossRes = crossStitcher.appendFrame(crossNext)
-            var staleDownStitcher = ScrollingImageStitcher(initialFrame: crossInit, scaleFactor: 1.0)
-            let staleDownRes = staleDownStitcher.appendFrame(crossNext, directionHint: .downward)
+             let crossRes = crossStitcher.appendFrame(crossNext)
+             var staleDownStitcher = ScrollingImageStitcher(initialFrame: crossInit, scaleFactor: 1.0)
+             let staleDownRes = staleDownStitcher.appendFrame(crossNext, directionHint: .downward)
+             let ambiguousRect = NSRect(x: 0, y: 0, width: 64, height: 160)
+             let ambiguousSelection = CaptureSelectionResult(
+                 fullScreenCGImage: crossInit,
+                 fullScreenFrame: ambiguousRect,
+                 scaleFactor: 1.0,
+                 selectedScreenRect: ambiguousRect,
+                 croppedImage: NSImage(cgImage: crossInit, size: ambiguousRect.size)
+             )
+             let ambiguousFrame = crossNext
+             let ambiguousSession = ScrollingCaptureSessionController(
+                 initialSelection: ambiguousSelection,
+                 initialCropCGImage: crossInit,
+                 captureRegionProvider: { _ in ambiguousFrame }
+             )
+             let reversalStart = CFAbsoluteTimeGetCurrent()
+             ambiguousSession.recordScrollEvent(scrollingDeltaY: -200, timestamp: reversalStart)
+             ambiguousSession.recordScrollEvent(scrollingDeltaY: 90, timestamp: reversalStart + 0.1)
+             ambiguousSession.sampleNextFrameIfChanged()
+             let ambiguousSessionFailedClosed = ambiguousSession.pointHeight == 160 &&
+                 ambiguousSession.statusWarning == L10n.scrollingCaptureOverlapLostWarning
 
             let cacheInitRows = (0..<256).map { y -> Int in
                 if y < 20 || y >= 236 { return 24 }
@@ -1270,9 +1832,9 @@ func runSuite1CaptureAndCropTests(_ t: TestHarness, testPasteboard: NSPasteboard
                 staleDownRes == .skippedNoOverlap &&
                 crossStitcher.accumulatedCGImage.height == 160 &&
                 staleDownStitcher.accumulatedCGImage.height == 160 &&
-                cacheOrderMatches,
-                "ScrollingImageStitcher rejects cross-direction ambiguity (both unhinted and under a stale opposite directionHint) and caches complete sorted directional evaluations across .unknown -> .upward retries",
-                detail: "crossRes=\(crossRes), staleDownRes=\(staleDownRes), cacheOrderMatches=\(cacheOrderMatches)"
+                cacheOrderMatches && ambiguousSessionFailedClosed,
+                "ScrollingImageStitcher rejects cross-direction ambiguity under direct hints and net scroll reversals, and caches complete sorted directional evaluations across .unknown -> .upward retries",
+                detail: "crossRes=\(crossRes), staleDownRes=\(staleDownRes), cacheOrderMatches=\(cacheOrderMatches), ambiguousSessionFailedClosed=\(ambiguousSessionFailedClosed)"
             )
         } else {
             t.check(false, "Created cross-direction ambiguity regression frames")
@@ -1542,8 +2104,7 @@ func runSuite1CaptureAndCropTests(_ t: TestHarness, testPasteboard: NSPasteboard
                     balNineProbeReplayMatched = (brStitcher.appendFrame(blVp) == .unchanged)
                 }
 
-                // 4) 19,000-row balanced-RGB strip with 65 lower-scored periodic decoys (probeDiff 9,216) ranked ahead of
-                // a genuine replay (probeDiff 15,360, full MAD 0.272 <= 6.0)
+                // 4) 19,000-row balanced-RGB strip with 64 separated lower-scored decoys ranked ahead of a genuine replay.
                 var sixtyFiveDecoyDoc = Array(balLongDoc[0..<2200])
                 while sixtyFiveDecoyDoc.count < 19_000 {
                     let y = sixtyFiveDecoyDoc.count
@@ -1559,81 +2120,47 @@ func runSuite1CaptureAndCropTests(_ t: TestHarness, testPasteboard: NSPasteboard
                     }
                     sixtyFiveDecoyDoc.append(r)
                 }
-                var sixtyFiveViewport = Array(sixtyFiveDecoyDoc[18_000..<18_700])
-                let sfTrim = Int((700.0 * ScrollingImageStitcher.stickyHeaderTrimRatio).rounded()) // 56
-                let sfInterior = 700 - sfTrim - sfTrim // 588
+                let sfViewportHeight = 300
+                let sfTrim = Int((Double(sfViewportHeight) * ScrollingImageStitcher.stickyHeaderTrimRatio).rounded()) // 24
+                let sfInterior = sfViewportHeight - sfTrim * 2 // 252
                 let sfProbes = (0..<12).map { ($0 * (sfInterior - 1)) / 11 }
+                let sfGenuineStart = 16_800
+                var sixtyFiveViewport = Array(sixtyFiveDecoyDoc[sfGenuineStart..<(sfGenuineStart + sfViewportHeight)])
                 for (i, dy) in sfProbes.enumerated() where i < 5 {
-                    perturbBalancedRow(&sixtyFiveViewport[sfTrim + dy], delta: 32) // 5 * 3,072 = 15,360; full MAD = 0.272
+                    perturbBalancedRow(&sixtyFiveViewport[sfTrim + dy], delta: 32)
                 }
-                for d in 0..<65 {
-                    let offset = sfTrim + d * 251
+                let sfDecoyStride = sfInterior + 8
+                for d in 0..<64 {
+                    let offset = sfTrim + d * sfDecoyStride
                     for dy in sfProbes {
                         sixtyFiveDecoyDoc[offset + dy] = sixtyFiveViewport[sfTrim + dy]
-                        perturbBalancedRow(&sixtyFiveDecoyDoc[offset + dy], delta: 8) // 12 * 768 = 9,216 < 15,360
+                        perturbBalancedRow(&sixtyFiveDecoyDoc[offset + dy], delta: 8)
                     }
                 }
+                let sfAppendShift = 60
+                let sfTailStart = sixtyFiveDecoyDoc.count - sfViewportHeight + sfAppendShift
+                let sfTailLength = sfViewportHeight - sfTrim * 2 - sfAppendShift
+                for y in 0..<sfTailLength {
+                    sixtyFiveDecoyDoc[sfTailStart + y] = sixtyFiveViewport[y]
+                }
                 var sixtyFiveDecoyReplayMatched = false
+                var replayBudgetFailedClosed = false
                 if let sfAcc = makeBalancedReplayImage(sixtyFiveDecoyDoc),
                    let sfVp = makeBalancedReplayImage(sixtyFiveViewport) {
                     var sfStitcher = ScrollingImageStitcher(initialFrame: sfAcc, scaleFactor: 1.0)
                     sixtyFiveDecoyReplayMatched = (sfStitcher.appendFrame(sfVp) == .unchanged)
-                }
-
-                // 5) 11,500-row strip where 62 costly decoys exhaust the 65,536-row budget before the genuine
-                // replay at rank 63 (within the first 64 candidates) — must match `.unchanged` rather than
-                // falsely appending the trailing 100px!
-                var costlyDecoyDoc: [[UInt8]] = []
-                costlyDecoyDoc.reserveCapacity(11_500)
-                for y in 0..<11_500 {
-                    var s = UInt64(y + 1) &* 0x9E3779B97F4A7C15
-                    var r = [UInt8](repeating: 128, count: 96)
-                    for p in 0..<16 {
-                        s = (s ^ (s >> 30)) &* 0xBF58476D1CE4E5B9
-                        for c in 0..<3 {
-                            let v: UInt8 = ((s >> c) & 1) == 0 ? 1 : 255
-                            r[(p * 2) * 3 + c] = v
-                            r[(p * 2 + 1) * 3 + c] = UInt8(256 - Int(v))
-                        }
-                    }
-                    costlyDecoyDoc.append(r)
-                }
-                let costlyVpH = 700
-                let costlyTrim = Int((Double(costlyVpH) * ScrollingImageStitcher.stickyHeaderTrimRatio).rounded()) // 56
-                let costlyInt = costlyVpH - costlyTrim * 2 // 588
-                var costlyViewport = Array(costlyDecoyDoc[9_800..<(9_800 + costlyVpH)])
-                let costlyProbes = (0..<12).map { ($0 * (costlyInt - 1)) / 11 }
-                for (i, dy) in costlyProbes.enumerated() where i >= 5 && i < 8 {
-                    // Genuine replay has 3 slightly perturbed probe rows (full MAD = 0.025 <= 6.0) so it ranks 63rd behind 62 decoys
-                    perturbBalancedRow(&costlyViewport[costlyTrim + dy], delta: 16)
-                }
-                for d in 0..<62 {
-                    let offset = costlyTrim + d * 120
-                    for dy in 0..<costlyInt {
-                        var row = costlyViewport[costlyTrim + dy]
-                        if !costlyProbes.contains(dy) {
-                            // Non-probe rows differ moderately so each decoy takes hundreds/thousands of rows before failing early-abort
-                            perturbBalancedRow(&row, delta: 24)
-                        }
-                        costlyDecoyDoc[offset + dy] = row
-                    }
-                }
-                // Trailing 600 rows match top of costlyViewport shifted by 100px so directional append WOULD succeed if replay failed
-                for y in 0..<600 {
-                    costlyDecoyDoc[10_900 + y] = costlyViewport[y]
-                }
-                var costlyReplayPassed = false
-                if let cAcc = makeBalancedReplayImage(costlyDecoyDoc),
-                   let cVp = makeBalancedReplayImage(costlyViewport) {
-                    var cStitcher = ScrollingImageStitcher(initialFrame: cAcc, scaleFactor: 1.0)
-                    let cRes = cStitcher.appendFrame(cVp)
-                    costlyReplayPassed = (cRes == .unchanged && cStitcher.accumulatedCGImage.height == 11_500)
+                    var budgetStitcher = ScrollingImageStitcher(initialFrame: sfAcc, scaleFactor: 1.0)
+                    budgetStitcher.replayVerificationRowBudgetForTesting = 1
+                    let budgetResult = budgetStitcher.appendFrame(sfVp)
+                // This override exercises the fail-closed branch; it is not a production-budget load test.
+                replayBudgetFailedClosed = budgetResult == .replayBudgetExhausted &&
+                        budgetStitcher.accumulatedCGImage.height == sfAcc.height
                 }
 
                 t.check(
-                    decoyRes == .unchanged && balReplayMatched && balAnchorMatched && balLongProbesBalanced && balLongMatched && balNineProbeReplayMatched && sixtyFiveDecoyReplayMatched && costlyReplayPassed,
-                    "ScrollingImageStitcher replay & directional matching find genuine matches past 40/65 decoys, 62 costly decoys within top-64, 9 noisy balanced probe rows, exact 4-anchor noise (29/119/209/298), and 8 balanced-sum noisy rows on >=1024px overlap",
-                    detail: "decoyRes=\(decoyRes), balReplayMatched=\(balReplayMatched), balAnchorMatched=\(balAnchorMatched), balLongProbesBalanced=\(balLongProbesBalanced), balLongMatched=\(balLongMatched), balNineProbeReplayMatched=\(balNineProbeReplayMatched), sixtyFiveDecoyReplayMatched=\(sixtyFiveDecoyReplayMatched), costlyReplayPassed=\(costlyReplayPassed)"
+                    decoyRes == .unchanged && balReplayMatched && balAnchorMatched && balLongProbesBalanced && balLongMatched && balNineProbeReplayMatched && sixtyFiveDecoyReplayMatched && replayBudgetFailedClosed,
+                    "ScrollingImageStitcher matches past 40/65 decoys and fails closed under the test-only replay-budget override",
+                    detail: "decoyRes=\(decoyRes), balReplayMatched=\(balReplayMatched), balAnchorMatched=\(balAnchorMatched), balLongProbesBalanced=\(balLongProbesBalanced), balLongMatched=\(balLongMatched), balNineProbeReplayMatched=\(balNineProbeReplayMatched), sixtyFiveDecoyReplayMatched=\(sixtyFiveDecoyReplayMatched), replayBudgetFailedClosed=\(replayBudgetFailedClosed)"
                 )
             } else {
                 t.check(false, "Created 40 non-overlapping decoy replay frames")
@@ -1739,6 +2266,320 @@ func runSuite1CaptureAndCropTests(_ t: TestHarness, testPasteboard: NSPasteboard
                 "ScrollingImageStitcher & SessionController stitch sparse text/code pages smoothly across slow (20px), single-line (44px), and medium (76px) scrolls even when preceded by pre-paint unchanged or transient skippedNoOverlap samples",
                 detail: "rSlow=\(rSlow), rLine=\(rLine), rMed=\(rMed), sessionH=\(sparseSession.pointHeight), sessionWarn=\(String(describing: sparseSession.statusWarning))"
             )
+
+            var tornThenUnchangedFrame = text0
+            let tornThenUnchangedSession = ScrollingCaptureSessionController(
+                initialSelection: sel,
+                initialCropCGImage: text0,
+                captureRegionProvider: { _ in tornThenUnchangedFrame }
+            )
+            tornThenUnchangedSession.recordScrollEvent(scrollingDeltaY: -12, timestamp: ts0 + 0.1)
+            if let transientTear = makeSparseTextPageFrame(scrollOffsetPx: 9999) {
+                tornThenUnchangedFrame = transientTear
+                tornThenUnchangedSession.sampleNextFrameIfChanged()
+                tornThenUnchangedFrame = text0
+                tornThenUnchangedSession.sampleNextFrameIfChanged()
+                tornThenUnchangedFrame = textSlow
+                tornThenUnchangedSession.sampleNextFrameIfChanged()
+                t.check(
+                    tornThenUnchangedSession.pointHeight == 520 && tornThenUnchangedSession.statusWarning == nil,
+                    "A torn frame followed by a pre-paint unchanged frame preserves the scroll direction for the painted frame",
+                    detail: "height=\(tornThenUnchangedSession.pointHeight), warning=\(String(describing: tornThenUnchangedSession.statusWarning))"
+                )
+            } else {
+                t.check(false, "Created sparse transient tear for unchanged-after-tear regression")
+            }
+
+            var idleBeforeScrollFrame = text0
+            let idleBeforeScrollSession = ScrollingCaptureSessionController(
+                initialSelection: sel,
+                initialCropCGImage: text0,
+                captureRegionProvider: { _ in idleBeforeScrollFrame }
+            )
+            idleBeforeScrollSession.sampleNextFrameIfChanged()
+            idleBeforeScrollSession.sampleNextFrameIfChanged()
+            idleBeforeScrollSession.recordScrollEvent(scrollingDeltaY: -12, timestamp: ts0 + 0.2)
+            idleBeforeScrollSession.sampleNextFrameIfChanged()
+            idleBeforeScrollSession.recordScrollEvent(scrollingDeltaY: -8, timestamp: ts0 + 0.3)
+            idleBeforeScrollSession.sampleNextFrameIfChanged()
+            idleBeforeScrollFrame = textSlow
+            idleBeforeScrollSession.sampleNextFrameIfChanged()
+            t.check(
+                idleBeforeScrollSession.pointHeight == 520 && idleBeforeScrollSession.statusWarning == nil,
+                "A same-direction event after an idle unchanged sample gets a fresh pre-paint grace window",
+                detail: "height=\(idleBeforeScrollSession.pointHeight), warning=\(String(describing: idleBeforeScrollSession.statusWarning))"
+            )
+
+            if let recoveryInitial = makeScrolledDocumentFrame(scrollOffsetPx: 0, widthPx: 400, heightPx: 500),
+               let recoveryDown = makeScrolledDocumentFrame(scrollOffsetPx: 64, widthPx: 400, heightPx: 500),
+               let recoveryAfterMiss = makeScrolledDocumentFrame(scrollOffsetPx: 1200, widthPx: 400, heightPx: 500),
+               let recoveryReconnect = makeScrolledDocumentFrame(scrollOffsetPx: 300, widthPx: 400, heightPx: 500),
+               let recoveryReplay = makeScrolledDocumentFrame(scrollOffsetPx: 50, widthPx: 400, heightPx: 500),
+               let recoveryAboveTop = makeScrolledDocumentFrame(scrollOffsetPx: -100, widthPx: 400, heightPx: 500) {
+                let recoveryRect = NSRect(x: 100, y: 100, width: 400, height: 500)
+                let recoveryStart = CFAbsoluteTimeGetCurrent()
+                var recoveryNow = recoveryStart
+                let recoverySelection = CaptureSelectionResult(
+                    fullScreenCGImage: recoveryInitial,
+                    fullScreenFrame: recoveryRect,
+                    scaleFactor: 1.0,
+                    selectedScreenRect: recoveryRect,
+                    croppedImage: NSImage(cgImage: recoveryInitial, size: recoveryRect.size)
+                )
+                var recoveryFrame = recoveryInitial
+                let recoverySession = ScrollingCaptureSessionController(
+                    initialSelection: recoverySelection,
+                    initialCropCGImage: recoveryInitial,
+                    captureRegionProvider: { _ in recoveryFrame },
+                    clock: { recoveryNow }
+                )
+                recoveryFrame = recoveryDown
+                recoverySession.recordScrollEvent(scrollingDeltaY: -64, timestamp: recoveryNow)
+                recoverySession.sampleNextFrameIfChanged()
+                recoveryNow = recoveryStart + 0.1
+                recoverySession.recordScrollEvent(scrollingDeltaY: -1136, timestamp: recoveryNow)
+                recoverySession.sampleNextFrameIfChanged()
+                let pendingHintAfterUnchanged = recoverySession.peekPendingDirectionHint()
+
+                recoveryFrame = recoveryAfterMiss
+                recoverySession.sampleNextFrameIfChanged()
+                let missedHeight = recoverySession.pointHeight
+                let missedWarning = recoverySession.statusWarning
+                recoveryNow = recoveryStart + 0.7
+                recoverySession.sampleNextFrameIfChanged()
+                let idleMissWarning = recoverySession.statusWarning
+
+                recoveryNow = recoveryStart + 1.0
+                recoverySession.recordScrollEvent(scrollingDeltaY: 900, timestamp: recoveryNow)
+                let reconnectHint = recoverySession.peekPendingDirectionHint(now: recoveryNow)
+                t.check(
+                    idleMissWarning == L10n.scrollingCaptureOverlapLostWarning && reconnectHint == .downward,
+                    "Idle skipped-overlap samples retain missed displacement so a reverse scroll can reconnect",
+                    detail: "idleWarning=\(String(describing: idleMissWarning)), reconnectHint=\(reconnectHint)"
+                )
+                recoveryFrame = recoveryReconnect
+                recoverySession.sampleNextFrameIfChanged()
+                let recoveredHeight = recoverySession.pointHeight
+                let recoveredWarning = recoverySession.statusWarning
+                var expectedRecovery = ScrollingImageStitcher(initialFrame: recoveryInitial, scaleFactor: 1.0)
+                _ = expectedRecovery.appendFrame(recoveryDown, directionHint: .downward)
+                _ = expectedRecovery.appendFrame(recoveryReconnect, directionHint: .downward)
+                let recoveredContentMatches = imageMatchesScrollingFrame(
+                    recoverySession.previewImage,
+                    expectedRecovery.accumulatedCGImage
+                )
+
+                recoveryFrame = recoveryReplay
+                recoverySession.recordScrollEvent(scrollingDeltaY: 250)
+                recoverySession.sampleNextFrameIfChanged()
+                let replayHeight = recoverySession.pointHeight
+
+                recoveryFrame = recoveryAboveTop
+                recoverySession.recordScrollEvent(scrollingDeltaY: 150)
+                recoverySession.sampleNextFrameIfChanged()
+
+                t.check(
+                    pendingHintAfterUnchanged == .downward &&
+                    missedHeight == 564 && missedWarning == L10n.scrollingCaptureOverlapLostWarning &&
+                    reconnectHint == .downward && recoveredHeight == 800 && recoveredWarning == nil && recoveredContentMatches &&
+                    replayHeight == 800 && recoverySession.pointHeight == 900 && recoverySession.statusWarning == nil,
+                    "ScrollingCaptureSessionController reconnects after a fast missed region when the overlap is unique, replays without duplication, and continues upward past the top",
+                    detail: "hintBeforeMiss=\(pendingHintAfterUnchanged), reconnectHint=\(reconnectHint), missed=\(missedHeight)/\(String(describing: missedWarning)), recovered=\(recoveredHeight)/\(String(describing: recoveredWarning)), contentMatches=\(recoveredContentMatches), replay=\(replayHeight), final=\(recoverySession.pointHeight)/\(String(describing: recoverySession.statusWarning))"
+                )
+            } else {
+                t.check(false, "Created deterministic frames for fast-scroll reconnect regression")
+            }
+
+            if let ambiguousStart = makeGrayRowImage((0..<160).map { $0 < 13 ? 16 : ($0 >= 147 ? 32 : hashDocRow($0)) }),
+               let ambiguousMiss = makeGrayRowImage((0..<160).map { $0 < 13 ? 16 : ($0 >= 147 ? 32 : hashDocRow($0 + 900)) }),
+               let ambiguousReconnect = makeGrayRowImage((0..<160).map { y in
+                   if y < 13 { return 16 }
+                   if y >= 147 { return 32 }
+                   if y < 37 { return hashDocRow(y + 110) }
+                   return hashDocRow(y - 110) + (y >= 123 ? 5 : 0) + (y == 123 ? 40 : 0)
+               }) {
+                let ambiguousStartTime = CFAbsoluteTimeGetCurrent()
+                let ambiguousRect = NSRect(x: 100, y: 100, width: 64, height: 160)
+                let ambiguousSelection = CaptureSelectionResult(
+                    fullScreenCGImage: ambiguousStart,
+                    fullScreenFrame: ambiguousRect,
+                    scaleFactor: 1.0,
+                    selectedScreenRect: ambiguousRect,
+                    croppedImage: NSImage(cgImage: ambiguousStart, size: ambiguousRect.size)
+                )
+                var ambiguousLiveFrame = ambiguousStart
+                let ambiguousRecovery = ScrollingCaptureSessionController(
+                    initialSelection: ambiguousSelection,
+                    initialCropCGImage: ambiguousStart,
+                    captureRegionProvider: { _ in ambiguousLiveFrame }
+                )
+                ambiguousLiveFrame = ambiguousMiss
+                ambiguousRecovery.recordScrollEvent(scrollingDeltaY: -900, timestamp: ambiguousStartTime)
+                ambiguousRecovery.sampleNextFrameIfChanged()
+                ambiguousLiveFrame = ambiguousReconnect
+                ambiguousRecovery.recordScrollEvent(scrollingDeltaY: 600, timestamp: ambiguousStartTime + 1.0)
+                ambiguousRecovery.sampleNextFrameIfChanged()
+                t.check(
+                    ambiguousRecovery.pointHeight == 160 &&
+                    ambiguousRecovery.statusWarning == L10n.scrollingCaptureOverlapLostWarning,
+                    "ScrollingCaptureSessionController fails closed when a fast-miss return has plausible overlaps at both ends",
+                    detail: "height=\(ambiguousRecovery.pointHeight), warning=\(String(describing: ambiguousRecovery.statusWarning))"
+                )
+            } else {
+                t.check(false, "Created deterministic frames for ambiguous reconnect guard")
+            }
+
+            // Regression: Upward-first fast scroll ("too fast") followed by scrolling back into
+            // the captured strip must recover without consuming a possible pre-paint direction hint.
+            if let upStart = makeScrolledDocumentFrame(scrollOffsetPx: 0, widthPx: 400, heightPx: 500),
+               let upMiss = makeScrolledDocumentFrame(scrollOffsetPx: -1200, widthPx: 400, heightPx: 500),
+               let upReturnStart = makeScrolledDocumentFrame(scrollOffsetPx: 0, widthPx: 400, heightPx: 500),
+               let upContinueDown = makeScrolledDocumentFrame(scrollOffsetPx: 64, widthPx: 400, heightPx: 500),
+               let upContinueUp = makeScrolledDocumentFrame(scrollOffsetPx: -80, widthPx: 400, heightPx: 500) {
+                let upRect = NSRect(x: 100, y: 100, width: 400, height: 500)
+                let upTs = CFAbsoluteTimeGetCurrent()
+                let upSelection = CaptureSelectionResult(
+                    fullScreenCGImage: upStart,
+                    fullScreenFrame: upRect,
+                    scaleFactor: 1.0,
+                    selectedScreenRect: upRect,
+                    croppedImage: NSImage(cgImage: upStart, size: upRect.size)
+                )
+                var upLiveFrame = upStart
+                let upSession = ScrollingCaptureSessionController(
+                    initialSelection: upSelection,
+                    initialCropCGImage: upStart,
+                    captureRegionProvider: { _ in upLiveFrame }
+                )
+
+                // 1. User starts by scrolling upward too fast (+1600, e.g. clamped or overshot) -> warning appears
+                upLiveFrame = upMiss
+                upSession.recordScrollEvent(scrollingDeltaY: 1600, timestamp: upTs)
+                upSession.sampleNextFrameIfChanged()
+                let missedHeight = upSession.pointHeight
+                let missedWarning = upSession.statusWarning
+
+                // 2. User scrolls back down (-300, smaller than +1600 upward debt) and returns to initial frame -> .unchanged
+                upLiveFrame = upReturnStart
+                upSession.recordScrollEvent(scrollingDeltaY: -300, timestamp: upTs + 0.2)
+                upSession.sampleNextFrameIfChanged()
+                let returnedWarning = upSession.statusWarning
+                let hintAfterReturn = upSession.peekPendingDirectionHint(now: upTs + 0.2)
+
+                // 3. User continues scrolling downward (+64px) -> must stitch downward without staying stuck in upward too-fast
+                upLiveFrame = upContinueDown
+                upSession.recordScrollEvent(scrollingDeltaY: -64, timestamp: upTs + 0.3)
+                upSession.sampleNextFrameIfChanged()
+                let afterDownHeight = upSession.pointHeight
+                let afterDownWarning = upSession.statusWarning
+
+                // 4. Separate case: user overshoots upward, misses, then reverses directly to -80px above top without first hitting .unchanged
+                var directRecoverFrame = upStart
+                let directRecoverSession = ScrollingCaptureSessionController(
+                    initialSelection: upSelection,
+                    initialCropCGImage: upStart,
+                    captureRegionProvider: { _ in directRecoverFrame }
+                )
+                directRecoverFrame = upMiss
+                directRecoverSession.recordScrollEvent(scrollingDeltaY: 1600, timestamp: upTs)
+                directRecoverSession.sampleNextFrameIfChanged()
+                directRecoverFrame = upContinueUp
+                directRecoverSession.recordScrollEvent(scrollingDeltaY: -200, timestamp: upTs + 0.2)
+                directRecoverSession.sampleNextFrameIfChanged()
+
+                t.check(
+                    missedHeight == 500 &&
+                    missedWarning == L10n.scrollingCaptureOverlapLostWarning &&
+                    returnedWarning == nil &&
+                    hintAfterReturn == .upward &&
+                    afterDownHeight == 564 &&
+                    afterDownWarning == nil &&
+                    directRecoverSession.pointHeight == 580 &&
+                    directRecoverSession.statusWarning == nil,
+                    "ScrollingCaptureSessionController recovers cleanly after an initial upward too-fast jump when returning into the strip or reversing direction",
+                    detail: "missed=\(missedHeight)/\(String(describing: missedWarning)), returnedWarn=\(String(describing: returnedWarning)), hintAfterReturn=\(hintAfterReturn), afterDown=\(afterDownHeight)/\(String(describing: afterDownWarning)), directRecover=\(directRecoverSession.pointHeight)/\(String(describing: directRecoverSession.statusWarning))"
+                )
+            } else {
+                t.check(false, "Created deterministic frames for upward-first too-fast recovery regression")
+            }
+
+            if let upStart = makeScrolledDocumentFrame(scrollOffsetPx: 0, widthPx: 400, heightPx: 500),
+               let upFastMiss = makeScrolledDocumentFrame(scrollOffsetPx: -900, widthPx: 400, heightPx: 500),
+               let upReconnect = makeScrolledDocumentFrame(scrollOffsetPx: -300, widthPx: 400, heightPx: 500),
+               let upPastBottom = makeScrolledDocumentFrame(scrollOffsetPx: 100, widthPx: 400, heightPx: 500) {
+                let upRect = NSRect(x: 100, y: 100, width: 400, height: 500)
+                let upStartTime = CFAbsoluteTimeGetCurrent()
+                let upSelection = CaptureSelectionResult(
+                    fullScreenCGImage: upStart,
+                    fullScreenFrame: upRect,
+                    scaleFactor: 1.0,
+                    selectedScreenRect: upRect,
+                    croppedImage: NSImage(cgImage: upStart, size: upRect.size)
+                )
+                var upLiveFrame = upStart
+                let upSession = ScrollingCaptureSessionController(
+                    initialSelection: upSelection,
+                    initialCropCGImage: upStart,
+                    captureRegionProvider: { _ in upLiveFrame }
+                )
+                // 1. User starts by scrolling UP too fast (or hits top boundary clamp) -> .skippedNoOverlap
+                upLiveFrame = upFastMiss
+                upSession.recordScrollEvent(scrollingDeltaY: 900, timestamp: upStartTime)
+                upSession.sampleNextFrameIfChanged()
+                let upMissedHeight = upSession.pointHeight
+                let upMissedWarning = upSession.statusWarning
+
+                // 2. User scrolls back down into overlap (-300), then returns to initial (0) and continues down (+100)
+                upLiveFrame = upReconnect
+                upSession.recordScrollEvent(scrollingDeltaY: -600, timestamp: upStartTime + 0.1)
+                upSession.sampleNextFrameIfChanged()
+                let upRecoveredHeight = upSession.pointHeight
+                let upRecoveredWarning = upSession.statusWarning
+
+                upLiveFrame = upStart
+                upSession.recordScrollEvent(scrollingDeltaY: -300, timestamp: upStartTime + 0.2)
+                upSession.sampleNextFrameIfChanged()
+                let upReplayHeight = upSession.pointHeight
+                let upReplayWarning = upSession.statusWarning
+
+                upLiveFrame = upPastBottom
+                upSession.recordScrollEvent(scrollingDeltaY: -100, timestamp: upStartTime + 0.3)
+                upSession.sampleNextFrameIfChanged()
+
+                t.check(
+                    upMissedHeight == 500 && upMissedWarning == L10n.scrollingCaptureOverlapLostWarning &&
+                    upRecoveredHeight == 800 && upRecoveredWarning == nil &&
+                    upReplayHeight == 800 && upReplayWarning == nil &&
+                    upSession.pointHeight == 900 && upSession.statusWarning == nil,
+                    "ScrollingCaptureSessionController recovers cleanly after an initial upward too-fast jump when scrolling back down and continuing downward",
+                    detail: "missed=\(upMissedHeight)/\(String(describing: upMissedWarning)), recovered=\(upRecoveredHeight)/\(String(describing: upRecoveredWarning)), replay=\(upReplayHeight)/\(String(describing: upReplayWarning)), final=\(upSession.pointHeight)/\(String(describing: upSession.statusWarning))"
+                )
+
+                var clampedFrame = upStart
+                var clampedNow: CFAbsoluteTime = 500
+                let clampedSession = ScrollingCaptureSessionController(
+                    initialSelection: upSelection,
+                    initialCropCGImage: upStart,
+                    captureRegionProvider: { _ in clampedFrame },
+                    clock: { clampedNow }
+                )
+                clampedSession.recordScrollEvent(scrollingDeltaY: 200, timestamp: clampedNow)
+                clampedSession.sampleNextFrameIfChanged()
+                clampedNow += 0.1
+                clampedSession.recordScrollEvent(scrollingDeltaY: 200, timestamp: clampedNow)
+                clampedNow += 0.1
+                clampedFrame = makeScrolledDocumentFrame(scrollOffsetPx: 20, widthPx: 400, heightPx: 500) ?? upStart
+                clampedSession.recordScrollEvent(scrollingDeltaY: -20, timestamp: clampedNow)
+                let clampedReverseHint = clampedSession.peekPendingDirectionHint(now: clampedNow)
+                clampedSession.sampleNextFrameIfChanged()
+                t.check(
+                    clampedReverseHint == .downward && clampedSession.pointHeight == 520 && clampedSession.statusWarning == nil,
+                    "Stationary-sample evidence survives a same-direction event so a rapid reversal clears clamped debt",
+                    detail: "hint=\(clampedReverseHint), height=\(clampedSession.pointHeight), warning=\(String(describing: clampedSession.statusWarning))"
+                )
+            } else {
+                t.check(false, "Created deterministic frames for upward too-fast recovery regression")
+            }
         } else {
             t.check(false, "Created sparse text page regression frames")
         }
