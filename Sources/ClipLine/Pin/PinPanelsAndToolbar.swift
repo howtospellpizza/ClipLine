@@ -119,15 +119,16 @@ struct PinToolbarView: View {
     var body: some View {
         let selectedTool: PinAnnotation.Tool? = vm.annotations.first(where: { $0.id == vm.selectedTextAnnotationID })?.tool
         let activeOrSelectedTool: PinAnnotation.Tool? = selectedTool ?? vm.activeTool
+        let styleTool: PinAnnotation.Tool? = (activeOrSelectedTool == .spotlight) ? nil : activeOrSelectedTool
 
         VStack(alignment: .leading, spacing: 6) {
             mainToolbarRow
-            if let styleTool = activeOrSelectedTool {
+            if let styleTool {
                 secondaryStyleRow(for: styleTool)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .animation(.spring(response: 0.22, dampingFraction: 0.85), value: activeOrSelectedTool != nil)
+        .animation(.spring(response: 0.22, dampingFraction: 0.85), value: styleTool != nil)
         .overlay(alignment: .bottom) {
             if let tooltip = vm.hoveredToolbarTooltip, !tooltip.isEmpty {
                 Text(tooltip)

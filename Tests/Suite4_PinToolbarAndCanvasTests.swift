@@ -246,6 +246,11 @@ func runSuite4PinToolbarAndCanvasTests(_ t: TestHarness, testPasteboard: NSPaste
     // Verify 4C: Toolbar expansion when selecting tools does NOT clip image canvas
     let canvasFrameBeforeTool = pinPanel.frame
     let tbHeightBeforeTool = tbPanel.frame.height
+    vm.activeTool = .spotlight
+    t.check(
+        tbPanel.frame.height == tbHeightBeforeTool,
+        "Selecting .spotlight (no style controls) keeps toolbar compact without an empty secondary row"
+    )
     vm.activeTool = .pen
     let tbHeightAfterTool = tbPanel.frame.height
     t.check(
@@ -255,6 +260,16 @@ func runSuite4PinToolbarAndCanvasTests(_ t: TestHarness, testPasteboard: NSPaste
     t.check(
         tbHeightAfterTool > tbHeightBeforeTool,
         "Detached toolbar panel auto-expands height (\(Int(tbHeightBeforeTool))pt -> \(Int(tbHeightAfterTool))pt) to show 细/中/粗 + colors"
+    )
+    vm.activeTool = .emoji
+    t.check(
+        tbPanel.frame.height > tbHeightBeforeTool,
+        "Selecting .emoji expands secondary style row for emoji picker"
+    )
+    vm.activeTool = nil
+    t.check(
+        tbPanel.frame.height == tbHeightBeforeTool,
+        "Clearing activeTool collapses secondary style row back to main row height"
     )
 
     // Verify 4D: Drawing annotations & Cmd+Z Undo via PinToolbarPanel key forwarding

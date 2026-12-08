@@ -525,6 +525,7 @@ struct ClotheslineBarView: View {
                                 .frame(width: 26, height: 22)
                             }
                             .buttonStyle(ClotheslineTrayIconButtonStyle(isActive: manager.isFramedPaddingEnabled))
+                            .accessibilityLabel(L10n.clotheslineFramePaddingLabel)
                             .help(L10n.clotheslineFramePaddingTooltip)
 
                             Button(action: { manager.toggleSelectAll() }) {
@@ -533,6 +534,7 @@ struct ClotheslineBarView: View {
                                     .frame(width: 26, height: 22)
                             }
                             .buttonStyle(ClotheslineTrayIconButtonStyle())
+                            .accessibilityLabel(L10n.clotheslineSelectAllLabel(allSelected: manager.items.allSatisfy(\.isSelected)))
                             .help(L10n.clotheslineSelectAllLabel(allSelected: manager.items.allSatisfy(\.isSelected)))
 
                             Button(action: { manager.saveSelectedToFolder() }) {

@@ -122,6 +122,20 @@ func runSuite7LocalizationQRAndDragTests(_ t: TestHarness, testPasteboard: NSPas
             singleTapFiredCount == 0 && doubleTapFiredCount == 1,
             "Double-clicking a clothesline photo fires only onDoubleTap and cancels pending onSingleTap"
         )
+        // Verify hover enter/exit and window-detach callbacks on ClotheslinePhotoDragNSView
+        var hoveredEvents: [Bool] = []
+        photoDragView.onHoverChanged = { hoveredEvents.append($0) }
+        if let enterEv = NSEvent.enterExitEvent(with: .mouseEntered, location: NSPoint(x: 10, y: 10), modifierFlags: [], timestamp: 0.04, windowNumber: 0, context: nil, eventNumber: 5, trackingNumber: 0, userData: nil),
+           let exitEv = NSEvent.enterExitEvent(with: .mouseExited, location: NSPoint(x: -10, y: -10), modifierFlags: [], timestamp: 0.05, windowNumber: 0, context: nil, eventNumber: 6, trackingNumber: 0, userData: nil) {
+            photoDragView.mouseEntered(with: enterEv)
+            photoDragView.mouseExited(with: exitEv)
+            photoDragView.mouseEntered(with: enterEv)
+            photoDragView.viewDidMoveToWindow()
+        }
+        t.check(
+            hoveredEvents == [true, false, true, false],
+            "ClotheslinePhotoDragNSView reports hover enter/exit and clears hover on window detach"
+        )
         // Verify fail-closed group drag when any item's PNG conversion fails
         ClotheslineManager.shared.toggleSelection(secondClipped.id)
         ClotheslineManager.shared.items[1].compositeImage = NSImage(size: .zero)
