@@ -22,6 +22,7 @@ final class ClotheslineManager: ObservableObject {
     @Published var items: [ClippedPinItem] = []
     @Published var toastMessage: String? = nil
     @Published var isFramedPaddingEnabled: Bool = false
+    @Published var hoveredItemID: UUID? = nil
 
     private(set) var dockPanel: NSPanel?
     private var dragSnapshotItems: [ClippedPinItem]? = nil
@@ -433,6 +434,16 @@ struct ClotheslineBarView: View {
                         ForEach(manager.items) { item in
                             HangingPhotoView(
                                 item: item,
+                                isHovered: manager.hoveredItemID == item.id,
+                                onHoverChanged: { hovering in
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                                        if hovering {
+                                            manager.hoveredItemID = item.id
+                                        } else if manager.hoveredItemID == item.id {
+                                            manager.hoveredItemID = nil
+                                        }
+                                    }
+                                },
                                 onSingleTap: { manager.toggleSelection(item.id) },
                                 onDoubleTap: { manager.restoreToCanvas(item) },
                                 onDelete: { manager.removeItem(item.id) }
@@ -449,22 +460,19 @@ struct ClotheslineBarView: View {
                         .offset(y: 2)
                         .zIndex(2)
 
-                    VStack(spacing: 5) {
+                    VStack(spacing: 6) {
                         HStack(spacing: 5) {
                             Button(action: { manager.syncSelectedToClipboard(silent: false) }) {
-                                HStack(spacing: 3) {
+                                HStack(spacing: 4) {
                                     Image(systemName: "doc.on.doc.fill")
                                         .font(.system(size: 10, weight: .bold))
                                     Text(L10n.clotheslineCopyCountLabel(manager.selectedItems.count))
-                                        .font(.system(size: 11, weight: .bold))
+                                        .font(.system(size: 11, weight: .semibold))
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(manager.selectedItems.isEmpty ? Color.gray.opacity(0.4) : Color.accentColor)
-                                .foregroundColor(.white)
-                                .clipShape(Capsule())
+                                .padding(.horizontal, 10)
+                                .frame(height: 24)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClotheslinePrimaryButtonStyle(isDisabled: manager.selectedItems.isEmpty))
                             .disabled(manager.selectedItems.isEmpty)
                             .help(L10n.clotheslineCopyTooltip)
                             .fixedSize()
@@ -473,87 +481,67 @@ struct ClotheslineBarView: View {
                                 Button(action: { manager.stitchSelectedToClipboard(axis: .vertical) }) {
                                     HStack(spacing: 3) {
                                         Image(systemName: "rectangle.split.1x2.fill")
-                                            .font(.system(size: 10.5, weight: .bold))
+                                            .font(.system(size: 10, weight: .semibold))
                                         Text(L10n.clotheslineStitchLabel)
-                                            .font(.system(size: 11, weight: .bold))
+                                            .font(.system(size: 11, weight: .semibold))
                                     }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color(red: 0.78, green: 0.54, blue: 0.28))
-                                    .foregroundColor(.white)
-                                    .clipShape(Capsule())
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(ClotheslineSecondaryButtonStyle())
                                 .help(L10n.clotheslineStitchTooltip)
                                 .fixedSize()
 
                                 Button(action: { manager.stitchSelectedToClipboard(axis: .horizontal) }) {
                                     HStack(spacing: 3) {
                                         Image(systemName: "rectangle.split.2x1.fill")
-                                            .font(.system(size: 10.5, weight: .bold))
+                                            .font(.system(size: 10, weight: .semibold))
                                         Text(L10n.clotheslineStitchHorizontalLabel)
-                                            .font(.system(size: 11, weight: .bold))
+                                            .font(.system(size: 11, weight: .semibold))
                                     }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color(red: 0.72, green: 0.46, blue: 0.22))
-                                    .foregroundColor(.white)
-                                    .clipShape(Capsule())
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(ClotheslineSecondaryButtonStyle())
                                 .help(L10n.clotheslineStitchHorizontalTooltip)
                                 .fixedSize()
                             }
                         }
 
-                        HStack(spacing: 6) {
+                        // Equal-width icon tray
+                        HStack(spacing: 2) {
                             Button(action: {
                                 manager.isFramedPaddingEnabled.toggle()
                                 manager.showToast(L10n.toastFramePaddingToggled(enabled: manager.isFramedPaddingEnabled))
                             }) {
-                                HStack(spacing: 3) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                            .stroke(manager.isFramedPaddingEnabled ? Color.white : Color.primary.opacity(0.8), lineWidth: 1.1)
-                                            .frame(width: 11, height: 9)
-                                        RoundedRectangle(cornerRadius: 1, style: .continuous)
-                                            .fill(manager.isFramedPaddingEnabled ? Color.white : Color.primary.opacity(0.75))
-                                            .frame(width: 6, height: 4.5)
-                                    }
-                                    Text(L10n.clotheslineFramePaddingLabel)
-                                        .font(.system(size: 10, weight: .semibold))
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .stroke(manager.isFramedPaddingEnabled ? Color.white : Color.primary.opacity(0.82), lineWidth: 1.15)
+                                        .frame(width: 12, height: 10)
+                                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                        .fill(manager.isFramedPaddingEnabled ? Color.white : Color.primary.opacity(0.78))
+                                        .frame(width: 6.5, height: 5)
                                 }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(manager.isFramedPaddingEnabled ? Color.accentColor : Color.primary.opacity(0.12))
-                                .foregroundColor(manager.isFramedPaddingEnabled ? .white : .primary.opacity(0.88))
-                                .clipShape(Capsule())
+                                .frame(width: 26, height: 22)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClotheslineTrayIconButtonStyle(isActive: manager.isFramedPaddingEnabled))
                             .help(L10n.clotheslineFramePaddingTooltip)
-                            .fixedSize()
-
-                            Text("·").foregroundColor(.secondary)
 
                             Button(action: { manager.toggleSelectAll() }) {
-                                Text(L10n.clotheslineSelectAllLabel(allSelected: manager.items.allSatisfy(\.isSelected)))
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundColor(.primary.opacity(0.85))
+                                Image(systemName: manager.items.allSatisfy(\.isSelected) ? "checkmark.square.fill" : "checkmark.square")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .frame(width: 26, height: 22)
                             }
-                            .buttonStyle(.plain)
-                            .fixedSize()
-
-                            Text("·").foregroundColor(.secondary)
+                            .buttonStyle(ClotheslineTrayIconButtonStyle())
+                            .help(L10n.clotheslineSelectAllLabel(allSelected: manager.items.allSatisfy(\.isSelected)))
 
                             Button(action: { manager.saveSelectedToFolder() }) {
                                 Image(systemName: "arrow.down.to.line")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(.primary.opacity(0.85))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .frame(width: 26, height: 22)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClotheslineTrayIconButtonStyle())
                             .help(L10n.clotheslineSaveSelectedTooltip)
-
-                            Text("·").foregroundColor(.secondary)
 
                             Button(action: {
                                 for channel in NotificationChannels.settingsChannels {
@@ -565,32 +553,35 @@ struct ClotheslineBarView: View {
                                 }
                             }) {
                                 Image(systemName: "keyboard")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(.primary.opacity(0.85))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .frame(width: 26, height: 22)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClotheslineTrayIconButtonStyle())
                             .help(L10n.shortcutMenuSettings)
-
-                            Text("·").foregroundColor(.secondary)
 
                             Button(action: { manager.clearAll() }) {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(.red.opacity(0.85))
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .frame(width: 26, height: 22)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClotheslineTrayIconButtonStyle(isDestructive: true))
                             .help(L10n.clotheslineClearAllTooltip)
                         }
+                        .padding(2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        )
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 8)
                     .background(.ultraThinMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.white.opacity(0.25), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
                     )
-                    .shadow(color: .black.opacity(0.3), radius: 5, x: 0, y: 3)
+                    .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
                 }
                 .padding(.trailing, 14)
             }
@@ -610,8 +601,64 @@ struct ClotheslineBarView: View {
     }
 }
 
+private struct ClotheslinePrimaryButtonStyle: ButtonStyle {
+    var isDisabled: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundColor(.white)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isDisabled ? Color.primary.opacity(0.22) : Color.accentColor)
+                    .brightness(configuration.isPressed ? -0.08 : 0)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct ClotheslineSecondaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundColor(.primary)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.18 : 0.10))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct ClotheslineTrayIconButtonStyle: ButtonStyle {
+    var isActive: Bool = false
+    var isDestructive: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundColor(
+                isActive ? .white : (isDestructive ? Color.red.opacity(0.88) : Color.primary.opacity(0.86))
+            )
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isActive
+                            ? Color.accentColor
+                            : (configuration.isPressed ? Color.primary.opacity(0.14) : Color.clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 struct HangingPhotoView: View {
     let item: ClippedPinItem
+    var isHovered: Bool = false
+    var onHoverChanged: ((Bool) -> Void)? = nil
     let onSingleTap: () -> Void
     let onDoubleTap: () -> Void
     let onDelete: () -> Void
@@ -637,14 +684,21 @@ struct HangingPhotoView: View {
                                 lineWidth: item.isSelected ? 2.2 : 0.8
                             )
                     )
-                    .opacity(item.isSelected ? 1.0 : 0.55)
-                    .scaleEffect(item.isSelected ? 1.0 : 0.94)
-                    .shadow(color: .black.opacity(0.38), radius: 5, x: 0, y: 4)
-                    .rotationEffect(.degrees(item.tiltAngle), anchor: .top)
+                    .opacity(item.isSelected || isHovered ? 1.0 : 0.58)
+                    .scaleEffect(isHovered ? 1.06 : (item.isSelected ? 1.0 : 0.94))
+                    .offset(y: isHovered ? -4 : 0)
+                    .shadow(
+                        color: .black.opacity(isHovered ? 0.48 : 0.36),
+                        radius: isHovered ? 9 : 5,
+                        x: 0,
+                        y: isHovered ? 7 : 4
+                    )
+                    .rotationEffect(.degrees(isHovered ? 0 : item.tiltAngle), anchor: .top)
             }
             .overlay(
                 ClotheslinePhotoInteractionOverlay(
                     item: item,
+                    onHoverChanged: onHoverChanged,
                     onSingleTap: onSingleTap,
                     onDoubleTap: onDoubleTap
                 )
@@ -653,12 +707,15 @@ struct HangingPhotoView: View {
             Button(action: onDelete) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 13))
-                    .foregroundColor(.black.opacity(0.65))
+                    .foregroundColor(.black.opacity(0.72))
                     .background(Circle().fill(Color.white))
             }
             .buttonStyle(.plain)
             .offset(x: 4, y: 12)
+            .opacity(isHovered ? 1.0 : 0.72)
+            .scaleEffect(isHovered ? 1.08 : 0.92)
         }
+        .animation(.spring(response: 0.24, dampingFraction: 0.72), value: isHovered)
         .help(L10n.clotheslinePhotoHelp)
     }
 }
@@ -681,12 +738,14 @@ final class ClotheslineRopeDragNSView: NSView {
 
 struct ClotheslinePhotoInteractionOverlay: NSViewRepresentable {
     let item: ClippedPinItem
+    var onHoverChanged: ((Bool) -> Void)? = nil
     let onSingleTap: () -> Void
     let onDoubleTap: () -> Void
 
     func makeNSView(context: Context) -> ClotheslinePhotoDragNSView {
         let view = ClotheslinePhotoDragNSView()
         view.item = item
+        view.onHoverChanged = onHoverChanged
         view.onSingleTap = onSingleTap
         view.onDoubleTap = onDoubleTap
         return view
@@ -694,6 +753,7 @@ struct ClotheslinePhotoInteractionOverlay: NSViewRepresentable {
 
     func updateNSView(_ nsView: ClotheslinePhotoDragNSView, context: Context) {
         nsView.item = item
+        nsView.onHoverChanged = onHoverChanged
         nsView.onSingleTap = onSingleTap
         nsView.onDoubleTap = onDoubleTap
     }
@@ -703,6 +763,7 @@ final class ClotheslinePhotoDragNSView: NSView, NSDraggingSource {
     static var activeDraggedItemID: UUID?
 
     var item: ClippedPinItem?
+    var onHoverChanged: ((Bool) -> Void)?
     var onSingleTap: (() -> Void)?
     var onDoubleTap: (() -> Void)?
     var singleTapDelaySeconds: TimeInterval = min(NSEvent.doubleClickInterval, 0.22)
@@ -710,6 +771,7 @@ final class ClotheslinePhotoDragNSView: NSView, NSDraggingSource {
     private var mouseDownPoint: NSPoint = .zero
     private var didStartDrag: Bool = false
     private var pendingSingleTapWorkItem: DispatchWorkItem?
+    private var hoverTrackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -724,6 +786,36 @@ final class ClotheslinePhotoDragNSView: NSView, NSDraggingSource {
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            onHoverChanged?(false)
+        }
+    }
 
     override func resetCursorRects() {
         super.resetCursorRects()
