@@ -398,14 +398,16 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
                     previousPanel.sharingType = .readOnly
                     previousPanel.alphaValue = 1
                     previousPanel.orderFrontRegardless()
-                    if let previousToolbar, vm.showToolbar {
+                    if let previousToolbar {
                         previousToolbar.sharingType = .readOnly
                         previousToolbar.alphaValue = 1
-                        if previousPanel.childWindows?.contains(previousToolbar) != true {
-                            previousPanel.addChildWindow(previousToolbar, ordered: .above)
+                        if vm.showToolbar {
+                            if previousPanel.childWindows?.contains(previousToolbar) != true {
+                                previousPanel.addChildWindow(previousToolbar, ordered: .above)
+                            }
+                            previousToolbar.order(.above, relativeTo: previousPanel.windowNumber)
+                            previousToolbar.orderFrontRegardless()
                         }
-                        previousToolbar.order(.above, relativeTo: previousPanel.windowNumber)
-                        previousToolbar.orderFrontRegardless()
                     }
                     NSApp.activate(ignoringOtherApps: true)
                     previousPanel.makeKeyAndOrderFront(nil)

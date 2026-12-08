@@ -28,6 +28,7 @@ struct ScrollingImageStitcher {
     private var lastEvaluatedFrameSignatures: [RowSignature]? = nil
     private var lastEvaluatedTerminalResult: ScrollingStitchResult? = nil
     private var lastEvaluatedDirectionHint: ScrollingDirectionHint = .unknown
+    private var lastEvaluatedAllowTailOverride: Bool = true
     private var lastEvaluatedDirectionalPair: (
         rows: [RowSignature],
         downEval: DirectionalEvaluation,
@@ -71,7 +72,8 @@ struct ScrollingImageStitcher {
 
     mutating func appendFrame(
         _ nextFrame: CGImage,
-        directionHint: ScrollingDirectionHint = .unknown
+        directionHint: ScrollingDirectionHint = .unknown,
+        allowTailOverride: Bool = true
     ) -> ScrollingStitchResult {
         guard nextFrame.width == accumulatedCGImage.width,
               nextFrame.height >= 32,
@@ -102,10 +104,11 @@ struct ScrollingImageStitcher {
         let topMargin = max(2, min(compareH / 4, Int((Double(frameH) * Self.stickyHeaderTrimRatio).rounded())))
         let bottomMargin = max(2, min(compareH / 4, Int((Double(frameH) * Self.stickyFooterTrimRatio).rounded())))
 
-        // 0. Fast cached short-circuit ONLY when the exact same signature frame AND directionHint are re-submitted
+        // 0. Fast cached short-circuit ONLY when the exact same signature frame, directionHint, AND tail-override policy are re-submitted
         if let lastRows = lastEvaluatedFrameSignatures,
            let lastResult = lastEvaluatedTerminalResult,
-           lastEvaluatedDirectionHint == directionHint,
+           (lastResult == .replayBudgetExhausted ||
+            (lastEvaluatedDirectionHint == directionHint && lastEvaluatedAllowTailOverride == allowTailOverride)),
            Self.signaturesExactlyEqual(lastRows, nextRows) {
             return lastResult
         }
@@ -129,42 +132,9 @@ struct ScrollingImageStitcher {
                 return cacheTerminalResult(
                     .unchanged,
                     directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
                     for: nextRows
                 )
-            }
-
-            // 2. Check if this viewport was already captured earlier in the accumulated image
-            // (handles scrolling up and scrolling back down through already-stitched content without duplicates)
-            let verificationBudgetOverride: Int?
-#if CLIPLINE_TEST
-            verificationBudgetOverride = replayVerificationRowBudgetForTesting
-#else
-            verificationBudgetOverride = nil
-#endif
-            let replayResult = Self.isInteriorAlreadyCaptured(
-                accumulatedRows: accumulatedRowSignatures,
-                nextRows: nextRows,
-                topMargin: topMargin,
-                bottomMargin: bottomMargin,
-                maxVerificationRowsOverride: verificationBudgetOverride
-            )
-            switch replayResult {
-            case .matched:
-                return cacheTerminalResult(
-                    .unchanged,
-                    directionHint: directionHint,
-                    for: nextRows
-                )
-            case .budgetExhausted:
-                return cacheTerminalResult(
-                    .replayBudgetExhausted,
-                    directionHint: directionHint,
-                    for: nextRows
-                )
-            case .cancelled:
-                return .skippedNoOverlap
-            case .notMatched:
-                break
             }
         }
 
@@ -262,12 +232,14 @@ struct ScrollingImageStitcher {
         let downLen = downConsistent ? max(0, compareH - topMargin - bottomMargin - downEval.bestShift!) : 0
         let upLen = upConsistent ? max(0, compareH - topMargin - bottomMargin - upEval.bestShift!) : 0
         let upBlocksDown = upConsistent && !(
+            allowTailOverride &&
             downConsistent &&
             downEval.bestScore <= 1.5 &&
             upEval.bestScore > 2.5 &&
             upLen * 3 <= downLen
         )
         let downBlocksUp = downConsistent && !(
+            allowTailOverride &&
             upConsistent &&
             upEval.bestScore <= 1.5 &&
             downEval.bestScore > 2.5 &&
@@ -286,6 +258,45 @@ struct ScrollingImageStitcher {
         case .upward:
             downValid = false
             upValid = upConsistent && !downBlocksUp
+        }
+
+        // Exact replays beat repeated-edge matches; approximate replays must not hide a valid extension.
+        let hasValidDirectionalScroll = downValid || upValid
+        do {
+            let verificationBudgetOverride: Int?
+#if CLIPLINE_TEST
+            verificationBudgetOverride = replayVerificationRowBudgetForTesting
+#else
+            verificationBudgetOverride = nil
+#endif
+            let replayResult = Self.isInteriorAlreadyCaptured(
+                accumulatedRows: accumulatedRowSignatures,
+                nextRows: nextRows,
+                topMargin: topMargin,
+                bottomMargin: bottomMargin,
+                threshold: hasValidDirectionalScroll ? 0 : 6.0,
+                maxVerificationRowsOverride: verificationBudgetOverride
+            )
+            switch replayResult {
+            case .matched:
+                return cacheTerminalResult(
+                    .unchanged,
+                    directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
+                    for: nextRows
+                )
+            case .budgetExhausted:
+                return cacheTerminalResult(
+                    .replayBudgetExhausted,
+                    directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
+                    for: nextRows
+                )
+            case .cancelled:
+                return .skippedNoOverlap
+            case .notMatched:
+                break
+            }
         }
         guard downValid || upValid else {
             // If no scroll shift matched, check whether the viewport is actually stationary with only a localized
@@ -316,12 +327,14 @@ struct ScrollingImageStitcher {
                 return cacheTerminalResult(
                     .unchanged,
                     directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
                     for: nextRows
                 )
             }
             return cacheTerminalResult(
                 .skippedNoOverlap,
                 directionHint: directionHint,
+                allowTailOverride: allowTailOverride,
                 for: nextRows
             )
         }
@@ -333,6 +346,7 @@ struct ScrollingImageStitcher {
             return cacheTerminalResult(
                 .reachedMaxHeight,
                 directionHint: directionHint,
+                allowTailOverride: allowTailOverride,
                 for: nextRows
             )
         }
@@ -374,6 +388,7 @@ struct ScrollingImageStitcher {
                     return cacheTerminalResult(
                         .skippedNoOverlap,
                         directionHint: directionHint,
+                        allowTailOverride: allowTailOverride,
                         for: nextRows
                     )
                 }
@@ -389,6 +404,7 @@ struct ScrollingImageStitcher {
                 _ = cacheTerminalResult(
                     .unchanged,
                     directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
                     for: nextRows
                 )
                 return .appended(addedPixels: availableNewHeight, totalPixelHeight: newTotalH)
@@ -431,6 +447,7 @@ struct ScrollingImageStitcher {
                 return cacheTerminalResult(
                     .skippedNoOverlap,
                     directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
                     for: nextRows
                 )
             }
@@ -447,6 +464,7 @@ struct ScrollingImageStitcher {
             _ = cacheTerminalResult(
                 .unchanged,
                 directionHint: directionHint,
+                allowTailOverride: allowTailOverride,
                 for: nextRows
             )
             return .appended(addedPixels: availableNewHeight, totalPixelHeight: newTotalH)
@@ -469,6 +487,7 @@ struct ScrollingImageStitcher {
                 return cacheTerminalResult(
                     .skippedNoOverlap,
                     directionHint: directionHint,
+                    allowTailOverride: allowTailOverride,
                     for: nextRows
                 )
             }
@@ -483,6 +502,7 @@ struct ScrollingImageStitcher {
             _ = cacheTerminalResult(
                 .unchanged,
                 directionHint: directionHint,
+                allowTailOverride: allowTailOverride,
                 for: nextRows
             )
             return .appended(addedPixels: availableNewHeight, totalPixelHeight: newTotalH)
@@ -492,11 +512,13 @@ struct ScrollingImageStitcher {
     private mutating func cacheTerminalResult(
         _ result: ScrollingStitchResult,
         directionHint: ScrollingDirectionHint,
+        allowTailOverride: Bool,
         for rows: [RowSignature]
     ) -> ScrollingStitchResult {
         lastEvaluatedFrameSignatures = rows
         lastEvaluatedTerminalResult = result
         lastEvaluatedDirectionHint = directionHint
+        lastEvaluatedAllowTailOverride = allowTailOverride
         return result
     }
 
@@ -747,6 +769,7 @@ struct ScrollingImageStitcher {
         let maxChangedRows = max(1, (length * 18) / 100)
         var changedRows = 0
         var unchangedNonUniformRows = 0
+        var changedNonUniformRows = 0
         for rowOffset in 0..<length {
             if (rowOffset & 0x7F) == 0 && Task.isCancelled { return false }
             let accRow = accumulatedRows[accStart + rowOffset]
@@ -756,6 +779,13 @@ struct ScrollingImageStitcher {
                 if changedRows > maxChangedRows {
                     return false
                 }
+                let accBandMin = min(min(accRow.bandSums.0, accRow.bandSums.1), min(accRow.bandSums.2, accRow.bandSums.3))
+                let accBandMax = max(max(accRow.bandSums.0, accRow.bandSums.1), max(accRow.bandSums.2, accRow.bandSums.3))
+                let nextBandMin = min(min(nextRow.bandSums.0, nextRow.bandSums.1), min(nextRow.bandSums.2, nextRow.bandSums.3))
+                let nextBandMax = max(max(nextRow.bandSums.0, nextRow.bandSums.1), max(nextRow.bandSums.2, nextRow.bandSums.3))
+                if (accBandMax - accBandMin) >= 96 || (nextBandMax - nextBandMin) >= 96 {
+                    changedNonUniformRows += 1
+                }
             } else {
                 let bandMin = min(min(nextRow.bandSums.0, nextRow.bandSums.1), min(nextRow.bandSums.2, nextRow.bandSums.3))
                 let bandMax = max(max(nextRow.bandSums.0, nextRow.bandSums.1), max(nextRow.bandSums.2, nextRow.bandSums.3))
@@ -764,7 +794,11 @@ struct ScrollingImageStitcher {
                 }
             }
         }
-        return unchangedNonUniformRows >= max(2, length / 25)
+        // Require non-uniform horizontal structure in the unchanged rows AND enough unchanged rows overall,
+        // and verify that non-uniform rows aren't mostly changed (which would indicate sparse text moved).
+        guard unchangedNonUniformRows >= max(2, length / 25) else { return false }
+        return changedNonUniformRows * 2 <= unchangedNonUniformRows &&
+            changedRows * 2 <= unchangedNonUniformRows
     }
 
     /// Rejects spurious line-grid alignments on mostly-blank pages where whitespace rows average out
@@ -948,6 +982,7 @@ struct ScrollingImageStitcher {
         nextRows: [RowSignature],
         topMargin: Int,
         bottomMargin: Int,
+        threshold: Double,
         maxVerificationRowsOverride: Int?
     ) -> ReplayLookupResult {
         let interiorLen = nextRows.count - topMargin - bottomMargin
@@ -957,7 +992,6 @@ struct ScrollingImageStitcher {
         let maxOffset = accumulatedRows.count - bottomMargin - interiorLen
         guard maxOffset >= topMargin else { return .notMatched }
 
-        let threshold = 6.0
         let samplesPerRow = sampleColumns * 3
         let maxAllowedTotal = Int((threshold * Double(interiorLen * samplesPerRow)).rounded(.up))
 
@@ -1062,7 +1096,14 @@ struct ScrollingImageStitcher {
                 return .cancelled
             }
             verifiedRows += score.rowsChecked
-            if score.mad <= threshold {
+            if score.mad <= threshold && overlapHasConsistentRows(
+                accumulatedRows: accumulatedRows,
+                accStart: cand.offset,
+                nextRows: nextRows,
+                nextStart: topMargin,
+                length: interiorLen,
+                meanMAD: score.mad
+            ) {
                 return .matched
             }
         }
@@ -1152,7 +1193,7 @@ struct ScrollingImageStitcher {
 
         var runningLowerBound = 0
         if length >= 64 {
-            let lbStride = 4
+            let lbStride = max(4, min(16, length / 16))
             var dy = 0
             while dy < length {
                 rowsChecked += 1
@@ -1162,7 +1203,7 @@ struct ScrollingImageStitcher {
                 }
                 dy += lbStride
             }
-            if runningLowerBound * 16 >= maxAllowedTotal {
+            if runningLowerBound * lbStride * 4 >= maxAllowedTotal {
                 for rem in 1..<lbStride {
                     if Task.isCancelled { return (.greatestFiniteMagnitude, rowsChecked) }
                     var rdy = rem
@@ -1175,23 +1216,22 @@ struct ScrollingImageStitcher {
                         rdy += lbStride
                     }
                 }
-            } else {
-                var exactTotalDiff = 0
-                let stride = max(2, min(16, length / 16))
-                for rem in 0..<stride {
-                    if Task.isCancelled { return (.greatestFiniteMagnitude, rowsChecked) }
-                    var sdy = rem
-                    while sdy < length {
-                        rowsChecked += 1
-                        exactTotalDiff += rowL1Diff(accumulatedRows[accStart + sdy], nextRows[nextStart + sdy])
-                        if exactTotalDiff > maxAllowedTotal {
-                            return (.greatestFiniteMagnitude, rowsChecked)
-                        }
-                        sdy += stride
-                    }
-                }
-                return (Double(exactTotalDiff) / Double(length * samplesPerRow), rowsChecked)
             }
+            var exactTotalDiff = 0
+            let stride = max(2, min(16, length / 16))
+            for rem in 0..<stride {
+                if Task.isCancelled { return (.greatestFiniteMagnitude, rowsChecked) }
+                var sdy = rem
+                while sdy < length {
+                    rowsChecked += 1
+                    exactTotalDiff += rowL1Diff(accumulatedRows[accStart + sdy], nextRows[nextStart + sdy])
+                    if exactTotalDiff > maxAllowedTotal {
+                        return (.greatestFiniteMagnitude, rowsChecked)
+                    }
+                    sdy += stride
+                }
+            }
+            return (Double(exactTotalDiff) / Double(length * samplesPerRow), rowsChecked)
         } else {
             for dy in 0..<length {
                 rowsChecked += 1
@@ -1335,6 +1375,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
     private var lastScrollEventDirection: ScrollingDirectionHint = .unknown
     private var directionChangeGeneration: UInt64 = 0
     private var lastSampleSkippedOverlap = false
+    private var firstMissInput: (generation: UInt64, directionChangeGeneration: UInt64, direction: ScrollingDirectionHint)?
     private var sawUnchangedSample = false
     private var sawStationarySample = false
     private var isFinished = false
@@ -1416,10 +1457,11 @@ final class ScrollingCaptureSessionController: ObservableObject {
         guard scrollingDeltaY.isFinite, abs(scrollingDeltaY) > 0.01 else { return }
         let timestamp = timestamp ?? clock()
         let eventDirection = Self.directionHint(scrollingDeltaY: scrollingDeltaY)
+        if lastScrollEventDirection != .unknown && lastScrollEventDirection != eventDirection {
+            directionChangeGeneration &+= 1
+        }
         if timestamp - lastScrollEventAt > 0.45 && !lastSampleSkippedOverlap {
             resetAccumulatedScrollDelta()
-        } else if lastScrollEventDirection != .unknown && lastScrollEventDirection != eventDirection {
-            directionChangeGeneration &+= 1
         }
         if abs(accumulatedScrollDeltaSinceLastSample) <= 0.01 {
             sawStationarySample = false
@@ -1465,6 +1507,10 @@ final class ScrollingCaptureSessionController: ObservableObject {
         }
         lastSampleFailed = false
         let now = clock()
+        if continuesAwayAfterMiss(generation: scrollEventGeneration, directionChangeGeneration: directionChangeGeneration, latestDirection: lastScrollEventDirection) {
+            applyStitchResult(.skippedNoOverlap, scrollDeltaSnapshot: nil, now: now)
+            return
+        }
         let hint = peekPendingDirectionHint(now: now)
         let latestHint = latestEventDirectionHint(now: now)
         let (res, usedRecoveryFallback) = Self.stitchSample(
@@ -1507,22 +1553,29 @@ final class ScrollingCaptureSessionController: ObservableObject {
         if res == .skippedNoOverlap,
            allowBidirectionalRecovery,
            !Task.isCancelled {
-            // After an overlap loss, the user may scroll slowly back or reverse past the captured strip even after
-            // >0.45s or mid-gesture direction flips (so primaryHint is `.unknown`). Checking each direction once
-            // via the cached directional pair still fails closed whenever both ends are unambiguous (`!oppositeUnambiguous`).
-            // Do not bypass `.unknown`'s cross-direction conflict guard when `primaryHint` was already `.unknown`
-            // and `latestEventHint` already tried (or when `allowBidirectionalRecovery` only needs to test the
-            // opposite of a stale/unknown hint? Wait — check `ambiguousRecovery`: `primaryHint` is `.downward`,
-            // `latestEventHint` is `.upward`).
+            // After an overlap loss, if the user scrolls slowly back without a recent wheel hint
+            // (`.unknown`), test `.downward` / `.upward` ONLY when the opposite direction has no
+            // plausible consistent overlap (`!oppositeConsistent`). Do not use the tail-exception
+            // (`upBlocksDown`/`downBlocksUp`) to manufacture a directional hint when BOTH ends
+            // have consistent candidates, otherwise a noisy true-direction reconnect can stitch onto
+            // the opposite end.
             for candidateHint in [ScrollingDirectionHint.downward, .upward] {
                 guard candidateHint != primaryHint, candidateHint != latestEventHint else { continue }
-                res = stitcher.appendFrame(nextCG, directionHint: candidateHint)
+                res = stitcher.appendFrame(nextCG, directionHint: candidateHint, allowTailOverride: false)
                 if case .appended = res {
                     return (res, true)
                 }
             }
         }
         return (res, false)
+    }
+
+    private func continuesAwayAfterMiss(generation: UInt64, directionChangeGeneration: UInt64, latestDirection: ScrollingDirectionHint) -> Bool {
+        guard let firstMissInput, firstMissInput.direction != .unknown else { return false }
+        // More input in the missed direction cannot restore overlap with the captured strip.
+        return generation != firstMissInput.generation &&
+            directionChangeGeneration == firstMissInput.directionChangeGeneration &&
+            (latestDirection == .unknown || latestDirection == firstMissInput.direction)
     }
 
     private func latestEventDirectionHint(now: CFAbsoluteTime) -> ScrollingDirectionHint? {
@@ -1590,10 +1643,12 @@ final class ScrollingCaptureSessionController: ObservableObject {
         now: CFAbsoluteTime
     ) {
         if case .appended = res {
+            firstMissInput = nil
             // Only consume accumulated wheel direction once a frame has actually been stitched (or expired > 0.45s)!
             // Preserving the wheel delta across `.unchanged` and transient intermediate `.skippedNoOverlap` samples
             // ensures the subsequent painted sample still receives the user's scroll direction hint.
-            if usedRecoveryFallback {
+            if usedRecoveryFallback &&
+                (scrollDeltaSnapshot == nil || scrollDeltaSnapshot?.generation == scrollEventGeneration) {
                 resetAccumulatedScrollDelta()
             } else {
                 consumeScrollDeltaSnapshot(scrollDeltaSnapshot, now: now)
@@ -1602,6 +1657,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
             sawUnchangedSample = false
             sawStationarySample = false
         } else if res == .unchanged {
+            firstMissInput = nil
             // Keep the hint through one pre-paint frame; repeated unchanged samples indicate clamping or stale input.
             if sawUnchangedSample {
                 resetAccumulatedScrollDelta()
@@ -1612,6 +1668,13 @@ final class ScrollingCaptureSessionController: ObservableObject {
             lastSampleSkippedOverlap = false
         } else if res == .skippedNoOverlap || res == .replayBudgetExhausted {
             // A missed jump remains unresolved until a frame is stitched or confirmed unchanged.
+            if firstMissInput == nil {
+                firstMissInput = (
+                    generation: scrollDeltaSnapshot?.generation ?? scrollEventGeneration,
+                    directionChangeGeneration: scrollDeltaSnapshot?.directionChangeGeneration ?? directionChangeGeneration,
+                    direction: scrollDeltaSnapshot?.latestEventDirection ?? lastScrollEventDirection
+                )
+            }
             lastSampleSkippedOverlap = true
             sawUnchangedSample = false
             sawStationarySample = false
@@ -1687,6 +1750,15 @@ final class ScrollingCaptureSessionController: ObservableObject {
             guard !isFinished, !Task.isCancelled else { break }
             if let nextCG {
                 let now = clock()
+                if continuesAwayAfterMiss(generation: scrollDeltaSnapshot.generation, directionChangeGeneration: scrollDeltaSnapshot.directionChangeGeneration, latestDirection: scrollDeltaSnapshot.latestEventDirection) {
+                    lastSampleFailed = false
+                    applyStitchResult(.skippedNoOverlap, scrollDeltaSnapshot: scrollDeltaSnapshot, now: now)
+                    if isFinalFlush {
+                        completeCapture()
+                        break
+                    }
+                    continue
+                }
                 let hint = directionHintForAsyncSample(scrollDeltaSnapshot, now: now)
                 let recoveryFallbackHint = recoveryFallbackDirectionHintForAsyncSample(
                     scrollDeltaSnapshot,
@@ -1722,6 +1794,14 @@ final class ScrollingCaptureSessionController: ObservableObject {
                 matchingTask = nil
                 guard !isFinished, !Task.isCancelled else { break }
                 lastSampleFailed = false
+                if continuesAwayAfterMiss(generation: scrollEventGeneration, directionChangeGeneration: directionChangeGeneration, latestDirection: lastScrollEventDirection) {
+                    applyStitchResult(.skippedNoOverlap, scrollDeltaSnapshot: scrollDeltaSnapshot, now: clock())
+                    if isFinalFlush {
+                        completeCapture()
+                        break
+                    }
+                    continue
+                }
                 stitcher = updatedStitcher
                 applyStitchResult(
                     res,
