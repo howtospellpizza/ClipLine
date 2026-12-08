@@ -1176,7 +1176,7 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         // Subtle drop shadow around the image rect
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -3), blur: 8, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 10, color: NSColor.black.withAlphaComponent(0.32).cgColor)
         ctx.setFillColor(NSColor.black.cgColor)
         ctx.fill(imgRect)
         ctx.restoreGState()
@@ -1273,26 +1273,27 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             }
         }
 
-        // 3. Draw crisp 4-sided accent border around imageRectInView (never clipped!)
+        // 3. Draw crisp 4-sided border around imageRectInView (crop mode uses accent, pinned mode uses subtle 1pt glass hairline)
+        let isCropActive = vm.canAdjustCrop && vm.activeTool == nil
         ctx.saveGState()
-        ctx.setStrokeColor(accent.cgColor)
-        ctx.setLineWidth(2.0)
+        ctx.setStrokeColor((isCropActive ? accent : NSColor.white.withAlphaComponent(0.28)).cgColor)
+        ctx.setLineWidth(isCropActive ? 1.5 : 1.0)
         ctx.stroke(imgRect)
         ctx.restoreGState()
 
         // 4. Draw 8 resize handle circles when in crop-adjust mode
-        if vm.canAdjustCrop && vm.activeTool == nil {
+        if isCropActive {
             for (_, pt) in handlePointsInView() {
-                let dotRect = CGRect(x: pt.x - 5.0, y: pt.y - 5.0, width: 10.0, height: 10.0)
+                let dotRect = CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9.0, height: 9.0)
                 ctx.saveGState()
-                ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 2.5, color: NSColor.black.withAlphaComponent(0.45).cgColor)
+                ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 2.5, color: NSColor.black.withAlphaComponent(0.38).cgColor)
                 ctx.setFillColor(NSColor.white.cgColor)
                 ctx.fillEllipse(in: dotRect)
                 ctx.restoreGState()
 
                 ctx.saveGState()
                 ctx.setStrokeColor(accent.cgColor)
-                ctx.setLineWidth(2.2)
+                ctx.setLineWidth(1.8)
                 ctx.strokeEllipse(in: dotRect)
                 ctx.restoreGState()
             }
