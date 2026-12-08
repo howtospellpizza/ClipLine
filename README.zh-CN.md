@@ -57,6 +57,14 @@ macOS 原生截图、标注与顶部“晾衣绳”贴图工具。
 </p>
 </details>
 
+<details>
+<summary>🎬 <b>查看演示：滚动截长图与自动重叠拼接</b></summary>
+<br>
+<p align="center">
+  <img src="assets/demo-scrolling-capture.gif" alt="滚动页面并将完整拼接结果固定为一张长截图" width="760">
+</p>
+</details>
+
 ---
 
 ### 2. 贴图画布与 9 种标注工具

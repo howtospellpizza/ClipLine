@@ -57,6 +57,14 @@ Use the global capture shortcut (factory default `⌃X`, secondary `⌘⇧X`):
 </p>
 </details>
 
+<details>
+<summary>🎬 <b>Watch demo: Scrolling long capture & overlap stitching</b></summary>
+<br>
+<p align="center">
+  <img src="assets/demo-scrolling-capture.gif" alt="Scroll a page and pin the complete stitched result as one tall screenshot" width="760">
+</p>
+</details>
+
 ---
 
 ### 2. Pin Canvas & 9 Annotation Tools
