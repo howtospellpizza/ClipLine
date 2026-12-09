@@ -4,6 +4,14 @@ All notable changes to **ClipLine** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## [0.4.0] - 2026-12-09
+
+### Changed
+- chore(ci): upgrade actions/checkout to v6 for Node 24 (#14) (f1e60e4)
+- feat(ui): refine pin toolbar and clothesline interactions (4aa6134)
+- feat(capture): add scrolling long capture, toolbar tooltips, and local codesign (#12) (580e523)
+- feat(pin,clothesline): add redo stack, rect/arrow handle resizing, and drag reordering (#11) (c06fd36)
+
 ## [0.3.0] - 2026-11-11
 
 ### Added
