@@ -964,6 +964,48 @@ enum L10n {
         }
     }
 
+    static var settingsPermissionSectionHeading: String {
+        switch AppLanguage.current {
+        case .en: return "System & Permissions"
+        case .zhHans: return "系统与权限"
+        }
+    }
+
+    static var settingsScreenRecordingLabel: String {
+        switch AppLanguage.current {
+        case .en: return "Screen Recording"
+        case .zhHans: return "屏幕录制权限"
+        }
+    }
+
+    static func settingsPermissionStatus(_ granted: Bool, lang: AppLanguage = .current) -> String {
+        switch lang {
+        case .en: return granted ? "Granted" : "Not Granted"
+        case .zhHans: return granted ? "已授权" : "未授权"
+        }
+    }
+
+    static var settingsOpenPrivacyButton: String {
+        switch AppLanguage.current {
+        case .en: return "Open Settings"
+        case .zhHans: return "前往设置"
+        }
+    }
+
+    static var settingsPermissionRestartHint: String {
+        switch AppLanguage.current {
+        case .en: return "After enabling in System Settings, relaunch ClipLine to apply."
+        case .zhHans: return "在系统设置中开启后，请重启 ClipLine 以生效。"
+        }
+    }
+
+    static var settingsVersionPrefix: String {
+        switch AppLanguage.current {
+        case .en: return "ClipLine"
+        case .zhHans: return "ClipLine"
+        }
+    }
+
     // MARK: - Scrolling Long Capture
 
     static func captureSelectionScrollHint(defaultScrollMode: Bool, lang: AppLanguage = .current) -> String {

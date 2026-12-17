@@ -463,4 +463,30 @@ func runSuite6ShortcutSettingsTests(_ t: TestHarness, testPasteboard: NSPasteboa
         "Native shortcut settings controller creates a titled window with hosted UI"
     )
 
+    var simulatedScreenAccess = false
+    let permissionModel = ShortcutSettingsModel(
+        store: shortcutStore,
+        runtime: restoreRuntime,
+        crosshairStore: isolatedCrosshairStore,
+        screenRecordingAccessCheck: { simulatedScreenAccess }
+    )
+    t.check(
+        !permissionModel.hasScreenRecordingAccess,
+        "Settings model reflects initial denied Screen Recording permission state"
+    )
+    let permissionController = ShortcutSettingsWindowController(model: permissionModel)
+    let heightWhenDenied = permissionController.window?.contentView?.bounds.height ?? 0
+    simulatedScreenAccess = true
+    permissionController.windowDidBecomeKey(
+        Notification(name: NSWindow.didBecomeKeyNotification, object: permissionController.window)
+    )
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let heightWhenGranted = permissionController.window?.contentView?.bounds.height ?? 0
+    t.check(
+        permissionModel.hasScreenRecordingAccess &&
+        heightWhenDenied >= heightWhenGranted &&
+        heightWhenGranted >= 342,
+        "Settings window refreshes Screen Recording permission state on key and keeps valid height when restart hint hides",
+        detail: "deniedHeight=\(heightWhenDenied), grantedHeight=\(heightWhenGranted)"
+    )
 }

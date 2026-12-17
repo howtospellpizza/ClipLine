@@ -9,28 +9,43 @@ final class ShortcutSettingsModel: ObservableObject {
     @Published private(set) var crosshairConfiguration: CrosshairConfiguration
     @Published private(set) var recordingAction: ShortcutAction?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var hasScreenRecordingAccess: Bool
 
     private let store: ShortcutConfigurationStore
     private let crosshairStore: CrosshairConfigurationStore
     private let runtime: ShortcutRuntime
+    private let screenRecordingAccessCheck: () -> Bool
 
     init(
         store: ShortcutConfigurationStore,
         runtime: ShortcutRuntime,
         crosshairStore: CrosshairConfigurationStore? = nil,
-        launchRegistrationFailures: [ShortcutRegistrationFailure] = []
+        launchRegistrationFailures: [ShortcutRegistrationFailure] = [],
+        screenRecordingAccessCheck: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() }
     ) {
         self.store = store
         let resolvedCrosshairStore = crosshairStore ?? CrosshairConfigurationStore()
         self.crosshairStore = resolvedCrosshairStore
         self.runtime = runtime
+        self.screenRecordingAccessCheck = screenRecordingAccessCheck
         self.configuration = runtime.configuration
         self.crosshairConfiguration = resolvedCrosshairStore.load()
+        self.hasScreenRecordingAccess = screenRecordingAccessCheck()
         self.errorMessage = launchRegistrationFailures.isEmpty
             ? nil
             : L10n.shortcutRuntimeMessage(
                 ShortcutRuntimeError.launchRegistrationFailed(launchRegistrationFailures)
             )
+    }
+
+    func refreshScreenRecordingAccess() {
+        hasScreenRecordingAccess = screenRecordingAccessCheck()
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func setCrosshairStyle(_ style: CrosshairStyle) {
@@ -141,117 +156,211 @@ struct ShortcutSettingsView: View {
     @ObservedObject var model: ShortcutSettingsModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.shortcutSettingsHeading)
-                .font(.title2)
-                .fontWeight(.semibold)
-            Text(L10n.shortcutSettingsHelp)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            VStack(spacing: 8) {
-                shortcutRow(.capture)
-                shortcutRow(.captureSecondary)
-                shortcutRow(.clipboard)
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 14) {
+            // Section 1: Global Shortcuts
+            settingsSection(title: L10n.shortcutSettingsHeading, subtitle: L10n.shortcutSettingsHelp) {
+                VStack(spacing: 0) {
+                    shortcutRow(.capture)
+                    cardDivider
+                    shortcutRow(.captureSecondary)
+                    cardDivider
+                    shortcutRow(.clipboard)
+                }
             }
 
-            Divider()
-                .padding(.vertical, 2)
-
-            Text(L10n.crosshairSectionHeading)
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    Text(L10n.crosshairStyleLabel)
-                        .frame(width: 112, alignment: .leading)
-                    HStack(spacing: 6) {
-                        ForEach(CrosshairStyle.allCases) { style in
-                            let selected = model.crosshairConfiguration.style == style
-                            Button {
-                                model.setCrosshairStyle(style)
-                            } label: {
-                                Text(L10n.crosshairStyleName(style))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 26)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(selected ? Color.accentColor : Color.primary.opacity(0.08))
+            // Section 2: Capture Crosshair & Loupe
+            settingsSection(title: L10n.crosshairSectionHeading) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Text(L10n.crosshairStyleLabel)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 72, alignment: .leading)
+                                Picker(
+                                    L10n.crosshairStyleLabel,
+                                    selection: Binding(
+                                        get: { model.crosshairConfiguration.style },
+                                        set: { model.setCrosshairStyle($0) }
                                     )
-                                    .foregroundStyle(selected ? Color.white : Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    Text(L10n.crosshairColorLabel)
-                        .frame(width: 112, alignment: .leading)
-                    HStack(spacing: 8) {
-                        ForEach(CrosshairColorPreset.allCases) { preset in
-                            let selected = model.crosshairConfiguration.color == preset
-                            Button {
-                                model.setCrosshairColor(preset)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(swatchColor(for: preset))
-                                        .frame(width: 12, height: 12)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(Color.primary.opacity(0.35), lineWidth: 0.8)
-                                        )
-                                    Text(L10n.crosshairColorName(preset))
-                                        .font(.system(size: 11.5, weight: .medium))
+                                ) {
+                                    ForEach(CrosshairStyle.allCases) { style in
+                                        Text(L10n.crosshairStyleName(style)).tag(style)
+                                    }
                                 }
-                                .padding(.horizontal, 8)
-                                .frame(height: 25)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.4)
-                                )
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.plain)
+
+                            HStack(spacing: 10) {
+                                Text(L10n.crosshairColorLabel)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 72, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    ForEach(CrosshairColorPreset.allCases) { preset in
+                                        let selected = model.crosshairConfiguration.color == preset
+                                        let label = L10n.crosshairColorName(preset)
+                                        Button {
+                                            model.setCrosshairColor(preset)
+                                        } label: {
+                                            Circle()
+                                                .fill(swatchColor(for: preset))
+                                                .frame(width: 16, height: 16)
+                                                .overlay(
+                                                    Circle()
+                                                        .strokeBorder(Color.primary.opacity(0.28), lineWidth: 0.8)
+                                                )
+                                                .padding(2.5)
+                                                .overlay(
+                                                    Circle()
+                                                        .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.8)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(label)
+                                        .accessibilityLabel(label)
+                                        .accessibilityAddTraits(selected ? .isSelected : [])
+                                    }
+                                    Text(L10n.crosshairColorName(model.crosshairConfiguration.color))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        CrosshairPreviewBox(configuration: model.crosshairConfiguration)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
+
+                    cardDivider
+
+                    Toggle(
+                        L10n.crosshairShowLoupeLabel,
+                        isOn: Binding(
+                            get: { model.crosshairConfiguration.showLoupe },
+                            set: { model.setShowLoupe($0) }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                }
+            }
+
+            // Section 3: System & Permissions
+            settingsSection(title: L10n.settingsPermissionSectionHeading) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(model.hasScreenRecordingAccess ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(L10n.settingsScreenRecordingLabel)
+                            .font(.callout)
+                        Text(L10n.settingsPermissionStatus(model.hasScreenRecordingAccess))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(model.hasScreenRecordingAccess ? Color.green : Color.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill((model.hasScreenRecordingAccess ? Color.green : Color.orange).opacity(0.14))
+                            )
+                        Spacer()
+                        if !model.hasScreenRecordingAccess {
+                            Button(L10n.settingsOpenPrivacyButton) {
+                                model.openScreenRecordingSettings()
+                            }
+                            .controlSize(.small)
                         }
                     }
+                    if !model.hasScreenRecordingAccess {
+                        Text(L10n.settingsPermissionRestartHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-
-                Toggle(
-                    L10n.crosshairShowLoupeLabel,
-                    isOn: Binding(
-                        get: { model.crosshairConfiguration.showLoupe },
-                        set: { model.setShowLoupe($0) }
-                    )
-                )
-                .toggleStyle(.checkbox)
-                .font(.callout)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             }
 
             if let errorMessage = model.errorMessage {
-                Text(errorMessage)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.updatesFrequently)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .font(.callout)
+                    Text(errorMessage)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.red.opacity(0.08))
+                )
             }
 
             HStack {
+                Text("\(L10n.settingsVersionPrefix) v\(ClipLineVersion.current)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button(L10n.shortcutRestoreDefaults) {
                     model.restoreDefaults()
                 }
             }
+            .padding(.top, 2)
         }
-        .padding(22)
+        .padding(18)
         .frame(width: 460, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 460, alignment: .topLeading)
+    }
+
+    private func settingsSection<Content: View>(
+        title: String,
+        subtitle: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            content()
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.035))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+        }
+    }
+
+    private var cardDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.07))
+            .frame(height: 1)
+            .padding(.leading, 12)
     }
 
     private func swatchColor(for preset: CrosshairColorPreset) -> Color {
@@ -259,13 +368,80 @@ struct ShortcutSettingsView: View {
     }
 
     private func shortcutRow(_ action: ShortcutAction) -> some View {
-        HStack(spacing: 12) {
+        let isRecording = model.recordingAction == action
+        return HStack(spacing: 12) {
             Text(L10n.shortcutName(action))
+                .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
             ShortcutRecorderRepresentable(model: model, action: action)
-                .frame(width: 156, height: 30)
+                .frame(width: 152, height: 28)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isRecording ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                )
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+}
+
+private struct CrosshairPreviewBox: View {
+    let configuration: CrosshairConfiguration
+
+    var body: some View {
+        Canvas { context, size in
+            // Dark checker backdrop so light/cyan crosshairs read clearly
+            let tile: CGFloat = 8
+            for row in 0..<Int(ceil(size.height / tile)) {
+                for col in 0..<Int(ceil(size.width / tile)) {
+                    let isLight = (row + col).isMultiple(of: 2)
+                    let rect = CGRect(x: CGFloat(col) * tile, y: CGFloat(row) * tile, width: tile, height: tile)
+                    context.fill(Path(rect), with: .color(isLight ? Color(white: 0.22) : Color(white: 0.16)))
+                }
+            }
+
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            let primary = Color(nsColor: configuration.color.nsColor)
+
+            if configuration.style == .full {
+                var guide = Path()
+                guide.move(to: CGPoint(x: 0, y: center.y))
+                guide.addLine(to: CGPoint(x: size.width, y: center.y))
+                guide.move(to: CGPoint(x: center.x, y: 0))
+                guide.addLine(to: CGPoint(x: center.x, y: size.height))
+                context.stroke(guide, with: .color(primary.opacity(0.45)), lineWidth: 1)
+            }
+
+            if configuration.style == .dotRing {
+                let ringRect = CGRect(x: center.x - 9, y: center.y - 9, width: 18, height: 18)
+                context.stroke(Path(ellipseIn: ringRect), with: .color(.black.opacity(0.75)), lineWidth: 3)
+                context.stroke(Path(ellipseIn: ringRect), with: .color(primary), lineWidth: 1.6)
+                let dotRect = CGRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4)
+                context.fill(Path(ellipseIn: dotRect), with: .color(primary))
+            } else {
+                var cross = Path()
+                cross.move(to: CGPoint(x: center.x - 10, y: center.y))
+                cross.addLine(to: CGPoint(x: center.x + 10, y: center.y))
+                cross.move(to: CGPoint(x: center.x, y: center.y - 10))
+                cross.addLine(to: CGPoint(x: center.x, y: center.y + 10))
+                context.stroke(cross, with: .color(.black.opacity(0.75)), lineWidth: 3)
+                context.stroke(cross, with: .color(primary), lineWidth: 1.5)
+            }
+
+            if configuration.showLoupe {
+                let loupe = CGRect(x: size.width - 17, y: size.height - 17, width: 13, height: 13)
+                context.fill(Path(ellipseIn: loupe), with: .color(.black.opacity(0.55)))
+                context.stroke(Path(ellipseIn: loupe), with: .color(.white.opacity(0.85)), lineWidth: 1.2)
+            }
+        }
+        .frame(width: 68, height: 68)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        .accessibilityHidden(true)
     }
 }
 
@@ -448,7 +624,7 @@ final class ShortcutRecordingButton: NSButton {
 final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model: ShortcutSettingsModel
     private var settingsHostingView: NSHostingView<ShortcutSettingsView>?
-    private var errorObservation: AnyCancellable?
+    private var layoutObservation: AnyCancellable?
 
     init(model: ShortcutSettingsModel) {
         self.model = model
@@ -466,7 +642,10 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         settingsHostingView = hostingView
         window.contentView = hostingView
         resizeWindowToFitContent()
-        errorObservation = model.$errorMessage.dropFirst().sink { [weak self] _ in
+        layoutObservation = Publishers.Merge(
+            model.$errorMessage.dropFirst().map { _ in () },
+            model.$hasScreenRecordingAccess.dropFirst().map { _ in () }
+        ).sink { [weak self] in
             DispatchQueue.main.async { self?.resizeWindowToFitContent() }
         }
     }
@@ -478,6 +657,9 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
     func show() {
         guard let window else { return }
         model.retryMissingRegistrationsIfNeeded()
+        if window.isKeyWindow {
+            model.refreshScreenRecordingAccess()
+        }
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         if !window.isVisible { window.center() }
@@ -485,6 +667,14 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         showWindow(nil)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        model.refreshScreenRecordingAccess()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        resizeWindowToFitContent()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -498,7 +688,11 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
     private func resizeWindowToFitContent() {
         guard let window, let settingsHostingView else { return }
         settingsHostingView.layoutSubtreeIfNeeded()
-        let height = max(342, ceil(settingsHostingView.fittingSize.height))
+        let naturalHeight = max(342, ceil(settingsHostingView.fittingSize.height))
+        let maxVisibleHeight = (window.screen ?? NSScreen.main).map {
+            max(342, floor($0.visibleFrame.height - 64))
+        }
+        let height = maxVisibleHeight.map { min(naturalHeight, $0) } ?? naturalHeight
         window.setContentSize(NSSize(width: 460, height: height))
     }
 }
