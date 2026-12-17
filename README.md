@@ -109,7 +109,7 @@ Every captured screenshot stays pinned at its exact screen coordinates. Use the 
 
 ### 3. Offline OCR, QR/Barcode Auto-Copy & Translation
 
-- **Offline OCR (`O`)**: Recognizes Simplified Chinese, Traditional Chinese, and English offline via macOS `Vision` and copies the extracted text directly to your clipboard.
+- **Offline OCR & partial text selection (`O`)**: Recognizes Simplified Chinese, Traditional Chinese, and English offline via macOS `Vision`, copies all recognized text to your clipboard, and overlays interactive selectable text directly on the pin. Drag across characters within or across lines, click a line, or drag a marquee to copy just that passage (`Shift`/`⌘` to extend selection, `T` to translate only the selected text, `Esc` to exit OCR overlay).
 - **QR / Barcode Scan (`Q`)**: Decodes QR codes and barcodes offline via `VNDetectBarcodesRequest`, **immediately copies all decoded payloads to your clipboard**, and prompts (`Keep Copied Only` / `Open in Browser`) before opening any detected `http`/`https` link.
 - **Translate (`T`)**: Runs OCR on the composited image and routes text to:
   1. Local translation daemon (`gloss-daemon`, or custom name via `CLIP_LINE_TRANSLATE_DAEMON`)
@@ -286,9 +286,9 @@ The table lists factory defaults; use **Keyboard Shortcuts** (`⌘,`) or `clipli
 | `⌘C` | Active pin | Copy composited image (keep pin open) |
 | `⌘S` | Active pin | Save as PNG |
 | `P` / `⇥` (`Tab`) | Active pin | Hang pin on the clothesline |
-| `O` | Active pin | Copy OCR text |
+| `O` | Active pin | Run OCR, copy full text & toggle selectable text overlay |
 | `Q` | Active pin | Scan QR code / barcode and copy payload |
-| `T` | Active pin | Run OCR and translate |
+| `T` | Active pin | Translate selected OCR text (or run OCR & translate) |
 | `⌫` / `Delete` | Active pin | Delete selected annotation |
 | `Space` | Active pin | Toggle toolbar |
 | `⌘Z` / `⌘⇧Z` | Active pin | Undo / Redo annotation |
@@ -306,7 +306,7 @@ On first capture, macOS prompts for **Screen Recording** permission. The prompt 
 
 1. Open **System Settings → Privacy & Security → Screen & System Audio Recording**.
 2. Enable `clipline` (or your terminal application if prompted).
-3. Restart the `clipline` process after granting permissions so the changes take effect.
+3. Restart the `clipline` process after granting permissions so the changes take effect. When Screen Recording permission is missing, the menu bar scissors icon shows an orange indicator dot with a direct menu link to System Settings.
 
 > **Note**: The updater reuses the existing certificate signing identity and identifier when available. Ad-hoc builds may require re-approving Screen Recording in System Settings after an update.
 

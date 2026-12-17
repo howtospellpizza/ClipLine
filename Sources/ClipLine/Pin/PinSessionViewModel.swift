@@ -5,6 +5,140 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Vision
 
+struct OCRTextBlock: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let text: String
+    /// Normalized rect in ClipLine's top-left origin coordinate space (`[0, 1] x [0, 1]`, y = 0 at top).
+    let normalizedRect: CGRect
+    /// Per-character normalized rects in ClipLine's top-left origin space (`characterRects.count == text.count`).
+    let characterRects: [CGRect]
+
+    init(id: UUID = UUID(), text: String, normalizedRect: CGRect, characterRects: [CGRect]? = nil) {
+        self.id = id
+        self.text = text
+        self.normalizedRect = normalizedRect
+        if let rects = characterRects, rects.count == text.count {
+            self.characterRects = rects
+        } else {
+            self.characterRects = Self.uniformCharacterRects(in: normalizedRect, count: text.count)
+        }
+    }
+
+    nonisolated static func visionToNormalizedRect(_ visionBox: CGRect) -> CGRect {
+        let clampedMinX = max(0, min(1, visionBox.minX))
+        let clampedMaxX = max(clampedMinX, min(1, visionBox.maxX))
+        let topY = max(0, min(1, 1.0 - visionBox.maxY))
+        let bottomY = max(topY, min(1, 1.0 - visionBox.minY))
+        return CGRect(
+            x: clampedMinX,
+            y: topY,
+            width: clampedMaxX - clampedMinX,
+            height: bottomY - topY
+        )
+    }
+
+    nonisolated static func uniformCharacterRects(in rect: CGRect, count: Int) -> [CGRect] {
+        guard count > 0 else { return [] }
+        let step = rect.width / CGFloat(count)
+        return (0..<count).map { idx in
+            CGRect(x: rect.minX + CGFloat(idx) * step, y: rect.minY, width: step, height: rect.height)
+        }
+    }
+
+    /// Converts Vision's bottom-left normalized boundingBox (`y = 0` at bottom) to ClipLine's top-left normalized space.
+    nonisolated static func fromVisionBoundingBox(_ visionBox: CGRect, text: String, characterRects: [CGRect]? = nil) -> OCRTextBlock {
+        OCRTextBlock(
+            text: text,
+            normalizedRect: visionToNormalizedRect(visionBox),
+            characterRects: characterRects
+        )
+    }
+
+    /// Interpolates missing per-character rects between nearest valid neighbor boxes (or block edges) so fallbacks never overlap real glyphs.
+    nonisolated static func fillMissingCharacterRects(_ rawRects: [CGRect?], in blockRect: CGRect) -> [CGRect] {
+        let count = rawRects.count
+        guard count > 0 else { return [] }
+        var result = Array(repeating: blockRect, count: count)
+        var idx = 0
+        while idx < count {
+            if let valid = rawRects[idx] {
+                result[idx] = valid
+                idx += 1
+                continue
+            }
+            var runEnd = idx + 1
+            while runEnd < count && rawRects[runEnd] == nil {
+                runEnd += 1
+            }
+            let leftEdge = idx > 0 ? (rawRects[idx - 1]?.maxX ?? blockRect.minX) : blockRect.minX
+            let rightEdge = runEnd < count ? (rawRects[runEnd]?.minX ?? blockRect.maxX) : blockRect.maxX
+            let spanMin = max(blockRect.minX, min(leftEdge, rightEdge))
+            let spanMax = min(blockRect.maxX, max(leftEdge, rightEdge))
+            let runCount = runEnd - idx
+            let step = max(0, spanMax - spanMin) / CGFloat(runCount)
+            for offset in 0..<runCount {
+                result[idx + offset] = CGRect(
+                    x: spanMin + CGFloat(offset) * step,
+                    y: blockRect.minY,
+                    width: step,
+                    height: blockRect.height
+                )
+            }
+            idx = runEnd
+        }
+        return result
+    }
+
+    /// Builds an `OCRTextBlock` with per-character Vision bounding boxes (interpolating missing glyphs between valid neighbors).
+    nonisolated static func fromVisionCandidate(_ candidate: VNRecognizedText, observationBox: CGRect) -> OCRTextBlock? {
+        let raw = candidate.string
+        guard let firstNonWS = raw.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }),
+              let lastNonWS = raw.lastIndex(where: { !$0.isWhitespace && !$0.isNewline }) else {
+            return nil
+        }
+        let endIdx = raw.index(after: lastNonWS)
+        let trimmedRange = firstNonWS..<endIdx
+        let trimmed = String(raw[trimmedRange])
+        guard !trimmed.isEmpty else { return nil }
+
+        let blockVisionBox: CGRect
+        if let tightBox = try? candidate.boundingBox(for: trimmedRange)?.boundingBox,
+           tightBox.width > 0, tightBox.height > 0 {
+            blockVisionBox = tightBox
+        } else {
+            blockVisionBox = observationBox
+        }
+        let normalizedBlockRect = visionToNormalizedRect(blockVisionBox)
+
+        var rawCharRects: [CGRect?] = []
+        rawCharRects.reserveCapacity(trimmed.count)
+        var cursor = firstNonWS
+        while cursor < endIdx {
+            let next = raw.index(after: cursor)
+            if let charBox = try? candidate.boundingBox(for: cursor..<next)?.boundingBox,
+               charBox.width > 0, charBox.height > 0 {
+                rawCharRects.append(visionToNormalizedRect(charBox))
+            } else {
+                rawCharRects.append(nil)
+            }
+            cursor = next
+        }
+        let charRects = fillMissingCharacterRects(rawCharRects, in: normalizedBlockRect)
+        return OCRTextBlock(text: trimmed, normalizedRect: normalizedBlockRect, characterRects: charRects)
+    }
+
+    nonisolated func substring(for range: Range<Int>) -> String {
+        let total = text.count
+        guard total > 0 else { return "" }
+        let lo = max(0, min(total, range.lowerBound))
+        let hi = max(lo, min(total, range.upperBound))
+        guard lo < hi else { return "" }
+        let start = text.index(text.startIndex, offsetBy: lo)
+        let end = text.index(text.startIndex, offsetBy: hi)
+        return String(text[start..<end])
+    }
+}
+
 // MARK: - Pin Window ViewModel (Dual-Panel Architecture: Image Canvas Panel + Detached Toolbar Panel)
 
 @MainActor
@@ -39,7 +173,14 @@ final class PinSessionViewModel: ObservableObject {
     @Published var cropScreenRect: NSRect?
     @Published var hasMovedWindow: Bool = false
 
-    @Published var annotations: [PinAnnotation] = []
+    @Published var annotations: [PinAnnotation] = [] {
+        didSet {
+            contentRevision &+= 1
+            if isPerformingOCR { cancelActiveOCR() }
+            if isOCROverlayActive { clearOCROverlay() }
+        }
+    }
+    private(set) var contentRevision: UInt64 = 0
     private(set) var undoHistory: [[PinAnnotation]] = []
     private(set) var redoHistory: [[PinAnnotation]] = []
     private var hasUsedUndoHistory = false
@@ -49,6 +190,10 @@ final class PinSessionViewModel: ObservableObject {
         didSet {
             if activeTool != nil {
                 selectedTextAnnotationID = nil
+                if isPerformingOCR { cancelActiveOCR() }
+                if isOCROverlayActive {
+                    clearOCROverlay()
+                }
             }
             if activeTool != .emoji {
                 hostingPanel?.canvasView?.teardownEmojiCaptureInputView()
@@ -109,8 +254,23 @@ final class PinSessionViewModel: ObservableObject {
     @Published var toastMessage: String? = nil
     @Published var hoveredToolbarTooltip: String? = nil
     @Published var isPerformingOCR: Bool = false
+    @Published var isOCROverlayActive: Bool = false
+    @Published var ocrTextBlocks: [OCRTextBlock] = []
+    /// Per-block selected character ranges (`[blockID: [Range<Int>]]`), supporting whole-block, partial, and disjoint additive selections.
+    @Published var selectedOCRCharRanges: [UUID: [Range<Int>]] = [:]
+    var selectedOCRBlockIDs: Set<UUID> {
+        get { Set(selectedOCRCharRanges.keys) }
+        set {
+            var next: [UUID: [Range<Int>]] = [:]
+            for block in ocrTextBlocks where newValue.contains(block.id) && !block.text.isEmpty {
+                next[block.id] = [0..<block.text.count]
+            }
+            selectedOCRCharRanges = next
+        }
+    }
     @Published var isClosed: Bool = false
     var activeOCRTask: Task<Void, Never>? = nil
+    private(set) var activeOCRGeneration: UInt64 = 0
     var qrURLOpenConfirmHandler: ((URL) -> Bool)? = nil
     var qrURLOpenAction: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
@@ -317,6 +477,9 @@ final class PinSessionViewModel: ObservableObject {
     }
 
     func applyResize(handle: ResizeHandle, startMouse: NSPoint, startCropRect: NSRect, currentMouse: NSPoint) {
+        if isPerformingOCR { cancelActiveOCR() }
+        if isOCROverlayActive { clearOCROverlay() }
+        contentRevision &+= 1
         guard let cg = fullScreenCGImage,
               let screenFrame = fullScreenFrame,
               let panel = hostingPanel
@@ -1206,34 +1369,230 @@ final class PinSessionViewModel: ObservableObject {
         }
     }
 
+    func finishOCRTaskIfCurrent(generation: UInt64) -> Bool {
+        guard !isClosed, activeOCRGeneration == generation else { return false }
+        isPerformingOCR = false
+        activeOCRTask = nil
+        return true
+    }
+
     func cancelActiveOCR() {
+        activeOCRGeneration &+= 1
         activeOCRTask?.cancel()
         activeOCRTask = nil
         isPerformingOCR = false
     }
 
-    func applyOCRResult(_ recognized: String, andTranslate: Bool, expectedChangeCount: Int, pasteboard: NSPasteboard) {
+    func clearOCROverlay() {
+        isOCROverlayActive = false
+        ocrTextBlocks = []
+        selectedOCRCharRanges = [:]
+        hostingPanel?.canvasView?.needsDisplay = true
+        if let canvas = hostingPanel?.canvasView {
+            canvas.window?.invalidateCursorRects(for: canvas)
+        }
+    }
+
+    func toggleOCROverlayOrRunOCR() {
+        if isOCROverlayActive {
+            clearOCROverlay()
+            return
+        }
+        runOCR(andTranslate: false)
+    }
+
+    /// Deterministically groups blocks into horizontal rows (strictly transitive), then sorts rows top-to-bottom and members left-to-right.
+    nonisolated static func readingOrderBlocks(_ blocks: [OCRTextBlock]) -> [OCRTextBlock] {
+        guard blocks.count > 1 else { return blocks }
+        let sortedByY = blocks.sorted { a, b in
+            if a.normalizedRect.midY != b.normalizedRect.midY {
+                return a.normalizedRect.midY < b.normalizedRect.midY
+            }
+            return a.normalizedRect.minX < b.normalizedRect.minX
+        }
+        var rows: [[OCRTextBlock]] = []
+        var rowAnchorMidY: [CGFloat] = []
+        var rowTolerance: [CGFloat] = []
+        for block in sortedByY {
+            let tol = max(0.008, block.normalizedRect.height * 0.5)
+            if let lastMidY = rowAnchorMidY.last,
+               let lastTol = rowTolerance.last,
+               abs(block.normalizedRect.midY - lastMidY) <= min(lastTol, tol) {
+                rows[rows.count - 1].append(block)
+            } else {
+                rows.append([block])
+                rowAnchorMidY.append(block.normalizedRect.midY)
+                rowTolerance.append(tol)
+            }
+        }
+        return rows.flatMap { row in
+            row.sorted { a, b in
+                if a.normalizedRect.minX != b.normalizedRect.minX {
+                    return a.normalizedRect.minX < b.normalizedRect.minX
+                }
+                return a.normalizedRect.midY < b.normalizedRect.midY
+            }
+        }
+    }
+
+    /// Normalizes a list of character ranges into sorted, non-overlapping intervals.
+    nonisolated static func normalizedDisjointRanges(_ ranges: [Range<Int>]) -> [Range<Int>] {
+        let nonEmpty = ranges.filter { !$0.isEmpty }.sorted {
+            if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+            return $0.upperBound < $1.upperBound
+        }
+        var merged: [Range<Int>] = []
+        for r in nonEmpty {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
+    }
+
+    nonisolated static func mergeSelectionRanges(
+        _ base: [UUID: [Range<Int>]],
+        _ overlay: [UUID: [Range<Int>]]
+    ) -> [UUID: [Range<Int>]] {
+        var merged = base
+        for (id, ranges) in overlay {
+            let combined = (merged[id] ?? []) + ranges
+            let normalized = normalizedDisjointRanges(combined)
+            if !normalized.isEmpty {
+                merged[id] = normalized
+            }
+        }
+        return merged
+    }
+
+    func selectedOCRText() -> String? {
+        guard !selectedOCRCharRanges.isEmpty else { return nil }
+        // ocrTextBlocks is already stored in readingOrderBlocks order; preserve selected characters verbatim (including whitespace)
+        var blockLines: [String] = []
+        for block in ocrTextBlocks {
+            guard let rawRanges = selectedOCRCharRanges[block.id] else { continue }
+            let ranges = Self.normalizedDisjointRanges(rawRanges)
+            let parts = ranges.map { block.substring(for: $0) }.filter { !$0.isEmpty }
+            if !parts.isEmpty {
+                blockLines.append(parts.joined(separator: " "))
+            }
+        }
+        let joined = blockLines.joined(separator: "\n")
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// Computes reading-order character selection ranges from `(startBlockIdx, startCharIdx)` to `(endBlockIdx, endCharIdx)` inclusive.
+    nonisolated static func characterRangesBetween(
+        blocks: [OCRTextBlock],
+        start: (blockIndex: Int, charIndex: Int),
+        end: (blockIndex: Int, charIndex: Int)
+    ) -> [UUID: [Range<Int>]] {
+        guard !blocks.isEmpty else { return [:] }
+        let sB = max(0, min(blocks.count - 1, start.blockIndex))
+        let eB = max(0, min(blocks.count - 1, end.blockIndex))
+        let orderedStart: (Int, Int)
+        let orderedEnd: (Int, Int)
+        if sB < eB || (sB == eB && start.charIndex <= end.charIndex) {
+            orderedStart = (sB, start.charIndex)
+            orderedEnd = (eB, end.charIndex)
+        } else {
+            orderedStart = (eB, end.charIndex)
+            orderedEnd = (sB, start.charIndex)
+        }
+        var result: [UUID: [Range<Int>]] = [:]
+        for idx in orderedStart.0...orderedEnd.0 {
+            let block = blocks[idx]
+            let total = block.text.count
+            guard total > 0 else { continue }
+            let lo = (idx == orderedStart.0) ? max(0, min(total - 1, orderedStart.1)) : 0
+            let hi = (idx == orderedEnd.0) ? max(lo + 1, min(total, orderedEnd.1 + 1)) : total
+            if lo < hi {
+                result[block.id] = [lo..<hi]
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    func copySelectedOCRBlocks(pasteboard: NSPasteboard? = nil) -> Bool {
+        guard let text = selectedOCRText() else { return false }
+        let pb = pasteboard ?? ClotheslineManager.shared.pasteboardProvider()
+        pb.clearContents()
+        guard pb.setString(text, forType: .string) else {
+            showToast(L10n.toastCopyFailed)
+            return false
+        }
+        showToast(L10n.toastOCRSelectionCopied(count: selectedOCRCharRanges.count))
+        return true
+    }
+
+    func translateSelectedOrRunOCR() {
+        if isOCROverlayActive, let raw = selectedOCRText() {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let pb = ClotheslineManager.shared.pasteboardProvider()
+            pb.clearContents()
+            guard pb.setString(trimmed, forType: .string) else {
+                showToast(L10n.toastCopyFailed)
+                return
+            }
+            triggerSmartTranslation(for: trimmed, pasteboard: pb)
+            return
+        }
+        runOCR(andTranslate: true)
+    }
+
+    func applyOCRResult(
+        _ recognized: String,
+        blocks: [OCRTextBlock] = [],
+        andTranslate: Bool,
+        expectedChangeCount: Int,
+        expectedContentRevision: UInt64? = nil,
+        pasteboard: NSPasteboard
+    ) {
         guard !isClosed else { return }
+        if let expectedRev = expectedContentRevision, expectedRev != contentRevision {
+            return
+        }
         let trimmed = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            clearOCROverlay()
             showToast(L10n.toastOCRNoTextFound)
             return
+        }
+        if !andTranslate && !blocks.isEmpty {
+            activeTool = nil
+            selectedTextAnnotationID = nil
+            ocrTextBlocks = Self.readingOrderBlocks(blocks)
+            selectedOCRBlockIDs = []
+            isOCROverlayActive = true
+            hostingPanel?.canvasView?.needsDisplay = true
+            if let canvas = hostingPanel?.canvasView {
+                canvas.window?.invalidateCursorRects(for: canvas)
+            }
         }
         guard pasteboard.changeCount == expectedChangeCount else {
             showToast(L10n.toastOCRClipboardChangedSkipped)
             return
         }
         pasteboard.clearContents()
-        pasteboard.setString(trimmed, forType: .string)
+        guard pasteboard.setString(trimmed, forType: .string) else {
+            showToast(L10n.toastCopyFailed)
+            return
+        }
         if andTranslate {
             triggerSmartTranslation(for: trimmed, pasteboard: pasteboard)
+        } else if !blocks.isEmpty {
+            showToast(L10n.toastOCROverlayReady)
         } else {
             showToast(L10n.toastOCRTextCopied)
         }
     }
 
     func runOCR(andTranslate: Bool = false) {
-        guard !isPerformingOCR, !isClosed else { return }
+        guard !isPerformingOCR, !isClosed, currentDragPoints.isEmpty else { return }
         commitPendingText()
         guard let composite = renderCompositeImage(),
               let tiff = composite.tiffRepresentation,
@@ -1245,6 +1604,9 @@ final class PinSessionViewModel: ObservableObject {
         }
 
         let initialChangeCount = ClotheslineManager.shared.pasteboardProvider().changeCount
+        let initialContentRevision = contentRevision
+        activeOCRGeneration &+= 1
+        let requestGeneration = activeOCRGeneration
 
         isPerformingOCR = true
         showToast(L10n.toastOCRInProgress(andTranslate: andTranslate))
@@ -1261,28 +1623,36 @@ final class PinSessionViewModel: ObservableObject {
                 try handler.perform([request])
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self = self, !self.isClosed else { return }
-                    self.isPerformingOCR = false
-                    self.activeOCRTask = nil
+                    guard let self = self,
+                          !Task.isCancelled,
+                          self.finishOCRTaskIfCurrent(generation: requestGeneration) else { return }
                     self.showToast(L10n.toastOCRError)
                 }
                 return
             }
 
             if Task.isCancelled { return }
-            let recognized = (request.results ?? [])
-                .compactMap { $0.topCandidates(1).first?.string }
+            var blocks: [OCRTextBlock] = []
+            for obs in request.results ?? [] {
+                guard let candidate = obs.topCandidates(1).first,
+                      let block = OCRTextBlock.fromVisionCandidate(candidate, observationBox: obs.boundingBox) else { continue }
+                blocks.append(block)
+            }
+            let orderedBlocks = PinSessionViewModel.readingOrderBlocks(blocks)
+            let recognized = orderedBlocks.map(\.text)
                 .joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
             await MainActor.run { [weak self] in
-                guard let self = self, !self.isClosed, !Task.isCancelled else { return }
-                self.isPerformingOCR = false
-                self.activeOCRTask = nil
+                guard let self = self,
+                      !Task.isCancelled,
+                      self.finishOCRTaskIfCurrent(generation: requestGeneration) else { return }
                 self.applyOCRResult(
                     recognized,
+                    blocks: orderedBlocks,
                     andTranslate: andTranslate,
                     expectedChangeCount: initialChangeCount,
+                    expectedContentRevision: initialContentRevision,
                     pasteboard: ClotheslineManager.shared.pasteboardProvider()
                 )
             }
@@ -1361,7 +1731,7 @@ final class PinSessionViewModel: ObservableObject {
     }
 
     func runQRCodeScan() {
-        guard !isPerformingOCR, !isClosed else { return }
+        guard !isPerformingOCR, !isClosed, currentDragPoints.isEmpty else { return }
         commitPendingText()
         guard let composite = renderCompositeImage(),
               let tiff = composite.tiffRepresentation,
@@ -1373,6 +1743,8 @@ final class PinSessionViewModel: ObservableObject {
         }
 
         let initialChangeCount = ClotheslineManager.shared.pasteboardProvider().changeCount
+        activeOCRGeneration &+= 1
+        let requestGeneration = activeOCRGeneration
         isPerformingOCR = true
         showToast(L10n.toastQRInProgress)
 
@@ -1383,9 +1755,9 @@ final class PinSessionViewModel: ObservableObject {
                 payloads = try Self.detectBarcodePayloads(in: cgImage)
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self = self, !self.isClosed else { return }
-                    self.isPerformingOCR = false
-                    self.activeOCRTask = nil
+                    guard let self = self,
+                          !Task.isCancelled,
+                          self.finishOCRTaskIfCurrent(generation: requestGeneration) else { return }
                     self.showToast(L10n.toastQRError)
                 }
                 return
@@ -1393,9 +1765,9 @@ final class PinSessionViewModel: ObservableObject {
 
             if Task.isCancelled { return }
             await MainActor.run { [weak self] in
-                guard let self = self, !self.isClosed, !Task.isCancelled else { return }
-                self.isPerformingOCR = false
-                self.activeOCRTask = nil
+                guard let self = self,
+                      !Task.isCancelled,
+                      self.finishOCRTaskIfCurrent(generation: requestGeneration) else { return }
                 self.applyBarcodePayloads(
                     payloads,
                     expectedChangeCount: initialChangeCount,
