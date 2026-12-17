@@ -6,7 +6,7 @@ import SwiftUI
 // MARK: - App Daemon & Carbon Global HotKey (Ctrl+X / Cmd+Shift+X / Ctrl+Cmd+V)
 
 @MainActor
-final class PinDaemonApp: NSObject, NSApplicationDelegate {
+final class PinDaemonApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var activePanels: [UUID: PinFloatingPanel] = [:]
     private(set) var activeToolbars: [UUID: NSPanel] = [:]
     private var localKeyMonitor: Any?
@@ -18,6 +18,9 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
     private var shortcutSettingsModel: ShortcutSettingsModel?
     private var settingsWindowController: ShortcutSettingsWindowController?
     private var statusItem: NSStatusItem?
+    private var permissionMenuItem: NSMenuItem?
+    private var permissionSeparatorItem: NSMenuItem?
+    var screenCaptureAccessProvider: () -> Bool = { ScreenCaptureOverlayController.hasLiveScreenCaptureAccess() }
     private var hotKeyRefs: [ShortcutAction: EventHotKeyRef] = [:]
     private var hotKeyEventHandler: EventHandlerRef?
     private var handledSettingsRequestIDs: Set<String> = []
@@ -220,12 +223,22 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: "ClipLine")
-            button.image?.isTemplate = true
             button.setAccessibilityLabel("ClipLine")
         }
 
         let menu = NSMenu()
+        menu.delegate = self
+
+        let permItem = menuItem(L10n.shortcutMenuPermissionNeeded, action: #selector(menuOpenScreenRecordingSettings(_:)))
+        permItem.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        permItem.isHidden = true
+        let permSep = NSMenuItem.separator()
+        permSep.isHidden = true
+        permissionMenuItem = permItem
+        permissionSeparatorItem = permSep
+        menu.addItem(permItem)
+        menu.addItem(permSep)
+
         let versionItem = NSMenuItem(title: "ClipLine v\(ClipLineVersion.current)", action: nil, keyEquivalent: "")
         versionItem.isEnabled = false
         menu.addItem(versionItem)
@@ -238,6 +251,59 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(menuItem(L10n.shortcutMenuQuit, action: #selector(menuQuit(_:))))
         item.menu = menu
+
+        refreshStatusItemPermissionState()
+    }
+
+    static func makeStatusBarIcon(hasScreenRecordingPermission: Bool) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: "scissors", accessibilityDescription: "ClipLine") else {
+            return nil
+        }
+        if hasScreenRecordingPermission {
+            base.isTemplate = true
+            return base
+        }
+        // Explicitly tint the scissors via symbol configuration (and draw orange dot) so it stays legible in both light & dark menu bars
+        let config = NSImage.SymbolConfiguration(paletteColors: [.labelColor])
+        let tintedBase = base.withSymbolConfiguration(config) ?? base
+        let size = NSSize(width: 18, height: 18)
+        let composed = NSImage(size: size, flipped: false) { rect in
+            tintedBase.draw(in: NSRect(x: 1, y: 1, width: 16, height: 16))
+            let dotRect = NSRect(x: rect.maxX - 6.5, y: 1.0, width: 5.5, height: 5.5)
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        composed.isTemplate = false
+        return composed
+    }
+
+    nonisolated func applicationDidBecomeActive(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            _ = refreshStatusItemPermissionState()
+        }
+    }
+
+    @discardableResult
+    func refreshStatusItemPermissionState() -> Bool {
+        let granted = screenCaptureAccessProvider()
+        statusItem?.button?.image = Self.makeStatusBarIcon(hasScreenRecordingPermission: granted)
+        permissionMenuItem?.title = L10n.shortcutMenuPermissionNeeded
+        permissionMenuItem?.isHidden = granted
+        permissionSeparatorItem?.isHidden = granted
+        return granted
+    }
+
+    nonisolated func menuWillOpen(_ menu: NSMenu) {
+        MainActor.assumeIsolated {
+            _ = refreshStatusItemPermissionState()
+        }
+    }
+
+    @objc private func menuOpenScreenRecordingSettings(_ sender: Any?) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func menuItem(_ title: String, action: Selector) -> NSMenuItem {
@@ -275,6 +341,7 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
     }
 
     func startInteractiveCapture(preferScrollingCapture: Bool = false) {
+        _ = refreshStatusItemPermissionState()
         if isCapturing {
             captureController.cancelActiveCapture(reason: "retriggered")
             isCapturing = false
@@ -536,12 +603,20 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
                 if keyPanel.viewModel?.pendingTextNormalizedPos != nil {
                     return false
                 }
+                if keyPanel.viewModel?.isOCROverlayActive == true {
+                    keyPanel.viewModel?.clearOCROverlay()
+                    return true
+                }
                 keyPanel.onClosePanel?()
                 return true
             }
             if let tbPanel = keyWindow as? PinToolbarPanel {
                 if tbPanel.viewModel?.pendingTextNormalizedPos != nil {
                     tbPanel.viewModel?.cancelPendingTextEditing()
+                    return true
+                }
+                if tbPanel.viewModel?.isOCROverlayActive == true {
+                    tbPanel.viewModel?.clearOCROverlay()
                     return true
                 }
                 tbPanel.onEscape?()
@@ -562,6 +637,10 @@ final class PinDaemonApp: NSObject, NSApplicationDelegate {
         if let frontPanel = bestPinPanel ?? activePanels.values.first(where: { $0.isVisible }) {
             if frontPanel.viewModel?.pendingTextNormalizedPos != nil {
                 frontPanel.viewModel?.cancelPendingTextEditing()
+                return true
+            }
+            if frontPanel.viewModel?.isOCROverlayActive == true {
+                frontPanel.viewModel?.clearOCROverlay()
                 return true
             }
             frontPanel.onClosePanel?()

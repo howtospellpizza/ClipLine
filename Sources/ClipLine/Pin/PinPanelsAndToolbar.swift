@@ -215,15 +215,15 @@ struct PinToolbarView: View {
             .opacity(vm.canRedo ? 1 : 0.38)
             .toolbarTooltip(L10n.toolbarRedoTooltip, vm: vm)
 
-            Button(action: { vm.runOCR(andTranslate: false) }) {
+            Button(action: { vm.toggleOCROverlayOrRunOCR() }) {
                 Image(systemName: "text.viewfinder")
                     .font(.system(size: 12, weight: .semibold))
                     .frame(width: 26, height: 26)
             }
-            .buttonStyle(ToolbarIconButtonStyle())
+            .buttonStyle(ToolbarIconButtonStyle(isActive: vm.isOCROverlayActive))
             .toolbarTooltip(L10n.toolbarOCRTooltip, vm: vm)
 
-            Button(action: { vm.runOCR(andTranslate: true) }) {
+            Button(action: { vm.translateSelectedOrRunOCR() }) {
                 Image(systemName: "character.bubble.fill")
                     .font(.system(size: 11.5, weight: .semibold))
                     .frame(width: 26, height: 26)
@@ -598,6 +598,14 @@ final class PinToolbarPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if let vm = viewModel, vm.pendingTextNormalizedPos != nil {
+            vm.cancelPendingTextEditing()
+            return
+        }
+        if let vm = viewModel, vm.isOCROverlayActive {
+            vm.clearOCROverlay()
+            return
+        }
         onEscape?()
     }
 
@@ -607,11 +615,7 @@ final class PinToolbarPanel: NSPanel {
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
-            if let vm = viewModel, vm.pendingTextNormalizedPos != nil {
-                vm.cancelPendingTextEditing()
-                return
-            }
-            onEscape?()
+            cancelOperation(nil)
             return
         }
         if let hosting = viewModel?.hostingPanel {
@@ -642,6 +646,14 @@ final class PinFloatingPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if let vm = viewModel, vm.pendingTextNormalizedPos != nil {
+            vm.cancelPendingTextEditing()
+            return
+        }
+        if let vm = viewModel, vm.isOCROverlayActive {
+            vm.clearOCROverlay()
+            return
+        }
         onClosePanel?()
     }
 
@@ -684,6 +696,10 @@ final class PinFloatingPanel: NSPanel {
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
         if event.keyCode == 53 {
+            if vm.isOCROverlayActive {
+                vm.clearOCROverlay()
+                return
+            }
             onClosePanel?()
             return
         }
@@ -716,6 +732,10 @@ final class PinFloatingPanel: NSPanel {
             return
         }
         if flags.contains(.command) && chars == "c" {
+            if vm.isOCROverlayActive && !vm.selectedOCRBlockIDs.isEmpty {
+                vm.copySelectedOCRBlocks()
+                return
+            }
             vm.copyToClipboard()
             return
         }
@@ -725,7 +745,7 @@ final class PinFloatingPanel: NSPanel {
         }
         let unmodifiedLetter = flags.intersection([.command, .option, .control]).isEmpty
         if unmodifiedLetter && chars == "o" {
-            vm.runOCR(andTranslate: false)
+            vm.toggleOCROverlayOrRunOCR()
             return
         }
         if unmodifiedLetter && chars == "q" {
@@ -733,7 +753,7 @@ final class PinFloatingPanel: NSPanel {
             return
         }
         if unmodifiedLetter && chars == "t" {
-            vm.runOCR(andTranslate: true)
+            vm.translateSelectedOrRunOCR()
             return
         }
         if unmodifiedLetter && chars == "l" {

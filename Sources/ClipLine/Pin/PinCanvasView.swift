@@ -51,6 +51,12 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private var windowDragStartMouseScreen: NSPoint = .zero
     private var windowDragStartOrigin: NSPoint = .zero
 
+    private var ocrDragStartViewPoint: NSPoint?
+    private var ocrDragCurrentViewPoint: NSPoint?
+    private var ocrDragBaseSelection: [UUID: [Range<Int>]] = [:]
+    private var ocrDragAnchorChar: (blockIndex: Int, charIndex: Int)?
+    private var ocrDragDidMove: Bool = false
+
     private(set) var textField: NSTextField?
     private var emojiCaptureInputView: NSTextView?
     private static let characterPaletteBundleID = "com.apple.CharacterPaletteIM"
@@ -599,6 +605,91 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         }
     }
 
+    private func normalizedRectToViewRect(_ r: CGRect, in imgRect: NSRect) -> NSRect {
+        let x = imgRect.minX + r.minX * imgRect.width
+        let y = imgRect.maxY - r.maxY * imgRect.height
+        let w = r.width * imgRect.width
+        let h = r.height * imgRect.height
+        return NSRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func ocrBlockViewRect(_ block: OCRTextBlock, in imgRect: NSRect) -> NSRect {
+        normalizedRectToViewRect(block.normalizedRect, in: imgRect)
+    }
+
+    private func ocrCharPosition(at pt: NSPoint, in imgRect: NSRect, exactOnly: Bool) -> (blockIndex: Int, charIndex: Int)? {
+        guard !vm.ocrTextBlocks.isEmpty else { return nil }
+        var bestBlockIdx: Int?
+        var bestDY = CGFloat.greatestFiniteMagnitude
+        var bestDX = CGFloat.greatestFiniteMagnitude
+        for (idx, block) in vm.ocrTextBlocks.enumerated() where !block.characterRects.isEmpty {
+            let rect = ocrBlockViewRect(block, in: imgRect)
+            if rect.insetBy(dx: -3, dy: -2).contains(pt) {
+                bestBlockIdx = idx
+                break
+            }
+            if !exactOnly {
+                let dx = pt.x < rect.minX ? rect.minX - pt.x : (pt.x > rect.maxX ? pt.x - rect.maxX : 0)
+                let dy = pt.y < rect.minY ? rect.minY - pt.y : (pt.y > rect.maxY ? pt.y - rect.maxY : 0)
+                // Always prefer a block on the pointer's row (smallest vertical distance) before comparing horizontal distance
+                if dy < bestDY - 0.5 || (abs(dy - bestDY) <= 0.5 && dx < bestDX) {
+                    bestDY = dy
+                    bestDX = dx
+                    bestBlockIdx = idx
+                }
+            }
+        }
+        guard let blockIdx = bestBlockIdx else { return nil }
+        let charRects = vm.ocrTextBlocks[blockIdx].characterRects
+        guard !charRects.isEmpty else { return nil }
+        var bestCharIdx = 0
+        var bestCharDist = CGFloat.greatestFiniteMagnitude
+        for (cIdx, normRect) in charRects.enumerated() {
+            let viewRect = normalizedRectToViewRect(normRect, in: imgRect)
+            if pt.x >= viewRect.minX && pt.x <= viewRect.maxX {
+                return (blockIdx, cIdx)
+            }
+            let d = abs(pt.x - viewRect.midX)
+            if d < bestCharDist {
+                bestCharDist = d
+                bestCharIdx = cIdx
+            }
+        }
+        return (blockIdx, bestCharIdx)
+    }
+
+    private func ocrSelectionRect(for block: OCRTextBlock, range: Range<Int>, in imgRect: NSRect) -> NSRect? {
+        let total = block.characterRects.count
+        guard total > 0 else { return nil }
+        let lo = max(0, min(total, range.lowerBound))
+        let hi = max(lo, min(total, range.upperBound))
+        guard lo < hi else { return nil }
+        var unionRect = normalizedRectToViewRect(block.characterRects[lo], in: imgRect)
+        if lo + 1 < hi {
+            for idx in (lo + 1)..<hi {
+                unionRect = unionRect.union(normalizedRectToViewRect(block.characterRects[idx], in: imgRect))
+            }
+        }
+        return unionRect
+    }
+
+    static func marqueeRect(from start: NSPoint, to current: NSPoint) -> NSRect? {
+        let dx = abs(current.x - start.x)
+        let dy = abs(current.y - start.y)
+        guard dx >= 4 || dy >= 4 else { return nil }
+        return NSRect(
+            x: min(start.x, current.x),
+            y: min(start.y, current.y),
+            width: max(2.0, dx),
+            height: max(2.0, dy)
+        )
+    }
+
+    private func ocrSelectionMarqueeRect() -> NSRect? {
+        guard let start = ocrDragStartViewPoint, let current = ocrDragCurrentViewPoint else { return nil }
+        return Self.marqueeRect(from: start, to: current)
+    }
+
     private func updateCursorForViewPoint(_ pt: NSPoint) {
         if let handle = activeResizeHandle {
             handle.cursor.set()
@@ -610,6 +701,10 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         }
         if draggingTextAnnotationID != nil || isDraggingPendingField {
             NSCursor.closedHand.set()
+            return
+        }
+        if vm.isOCROverlayActive && imageRectInView.contains(pt) {
+            NSCursor.iBeam.set()
             return
         }
         if let fieldRect = pendingFieldHitRect(), fieldRect.contains(pt) {
@@ -703,9 +798,41 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             return
         }
 
-        // 1. Check 8 resize handles & 4 borders first!
+        let imgRect = imageRectInView
+
+        // 1a. OCR text selection overlay takes precedence inside the image so edge text is selectable without triggering crop resize
+        if vm.isOCROverlayActive && imgRect.contains(pt) {
+            let extendSelection = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.command)
+            ocrDragStartViewPoint = pt
+            ocrDragCurrentViewPoint = pt
+            ocrDragDidMove = false
+            ocrDragBaseSelection = extendSelection ? vm.selectedOCRCharRanges : [:]
+            ocrDragAnchorChar = ocrCharPosition(at: pt, in: imgRect, exactOnly: true)
+            if let anchor = ocrDragAnchorChar {
+                let hitBlock = vm.ocrTextBlocks[anchor.blockIndex]
+                let fullRange = 0..<hitBlock.text.count
+                if extendSelection {
+                    if vm.selectedOCRCharRanges[hitBlock.id] != nil {
+                        vm.selectedOCRCharRanges.removeValue(forKey: hitBlock.id)
+                    } else if !fullRange.isEmpty {
+                        vm.selectedOCRCharRanges[hitBlock.id] = [fullRange]
+                    }
+                } else if !fullRange.isEmpty {
+                    vm.selectedOCRCharRanges = [hitBlock.id: [fullRange]]
+                }
+            } else if !extendSelection {
+                vm.selectedOCRCharRanges = [:]
+            }
+            needsDisplay = true
+            return
+        }
+
+        // 1b. Check 8 resize handles & 4 borders
         if let handle = hitTestResizeHandle(viewPoint: pt),
            let cropRect = vm.cropScreenRect {
+            if vm.isOCROverlayActive {
+                vm.clearOCROverlay()
+            }
             activeResizeHandle = handle
             resizeStartMouseScreen = screenPt
             resizeStartCropRect = cropRect
@@ -713,7 +840,6 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             return
         }
 
-        let imgRect = imageRectInView
         guard imgRect.contains(pt) else { return }
 
         // 2. Check if clicking/dragging ANY existing annotation
@@ -817,6 +943,9 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
                 return
             }
 
+            if vm.isPerformingOCR {
+                vm.cancelActiveOCR()
+            }
             vm.currentDragPoints = [normPt, normPt]
             needsDisplay = true
             return
@@ -841,6 +970,48 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             vm.pendingTextNormalizedPos = CGPoint(x: newX, y: newY)
             updateInlineTextFieldPosition()
             NSCursor.closedHand.set()
+            needsDisplay = true
+            return
+        }
+
+        if vm.isOCROverlayActive, let startPt = ocrDragStartViewPoint {
+            let pt = convert(event.locationInWindow, from: nil)
+            ocrDragCurrentViewPoint = pt
+            let imgRect = imageRectInView
+            let movedEnough = abs(pt.x - startPt.x) >= 4 || abs(pt.y - startPt.y) >= 4
+            if movedEnough {
+                ocrDragDidMove = true
+            }
+            if ocrDragDidMove {
+                if let anchor = ocrDragAnchorChar,
+                   let currentChar = ocrCharPosition(at: pt, in: imgRect, exactOnly: false) {
+                    let dragged = PinSessionViewModel.characterRangesBetween(
+                        blocks: vm.ocrTextBlocks,
+                        start: anchor,
+                        end: currentChar
+                    )
+                    vm.selectedOCRCharRanges = PinSessionViewModel.mergeSelectionRanges(ocrDragBaseSelection, dragged)
+                } else if let marquee = ocrSelectionMarqueeRect() {
+                    var dragged: [UUID: [Range<Int>]] = [:]
+                    for block in vm.ocrTextBlocks where !block.characterRects.isEmpty {
+                        var firstHit: Int?
+                        var lastHit: Int?
+                        for (cIdx, normRect) in block.characterRects.enumerated() {
+                            if normalizedRectToViewRect(normRect, in: imgRect).intersects(marquee) {
+                                if firstHit == nil { firstHit = cIdx }
+                                lastHit = cIdx
+                            }
+                        }
+                        if let lo = firstHit, let hi = lastHit {
+                            dragged[block.id] = [lo..<(hi + 1)]
+                        }
+                    }
+                    vm.selectedOCRCharRanges = PinSessionViewModel.mergeSelectionRanges(ocrDragBaseSelection, dragged)
+                } else {
+                    vm.selectedOCRCharRanges = ocrDragBaseSelection
+                }
+            }
+            NSCursor.iBeam.set()
             needsDisplay = true
             return
         }
@@ -1024,6 +1195,20 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         if isDraggingPendingField {
             isDraggingPendingField = false
             window?.invalidateCursorRects(for: self)
+            updateCursorForViewPoint(pt)
+            return
+        }
+
+        if vm.isOCROverlayActive, ocrDragStartViewPoint != nil {
+            ocrDragStartViewPoint = nil
+            ocrDragCurrentViewPoint = nil
+            ocrDragBaseSelection = [:]
+            ocrDragAnchorChar = nil
+            ocrDragDidMove = false
+            if !vm.selectedOCRCharRanges.isEmpty {
+                vm.copySelectedOCRBlocks()
+            }
+            needsDisplay = true
             updateCursorForViewPoint(pt)
             return
         }
@@ -1214,6 +1399,49 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             vm.drawAnnotationInCGContext(item, ctx: ctx, size: imgRect.size, scaleMultiplier: vm.scale, includeSpotlightBackdrop: false)
         }
         ctx.restoreGState()
+
+        // 2a. OCR interactive text-block overlay (screen-only, never exported in renderCompositeImage)
+        if vm.isOCROverlayActive && !vm.ocrTextBlocks.isEmpty {
+            ctx.saveGState()
+            ctx.clip(to: imgRect)
+            for block in vm.ocrTextBlocks {
+                let blockRect = ocrBlockViewRect(block, in: imgRect).insetBy(dx: -2, dy: -1)
+                let blockPath = CGPath(roundedRect: blockRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+                ctx.addPath(blockPath)
+                ctx.setFillColor(NSColor(calibratedRed: 0.15, green: 0.62, blue: 1.0, alpha: 0.10).cgColor)
+                ctx.fillPath()
+                ctx.addPath(blockPath)
+                ctx.setStrokeColor(NSColor(calibratedRed: 0.15, green: 0.62, blue: 1.0, alpha: 0.40).cgColor)
+                ctx.setLineWidth(1.0)
+                ctx.strokePath()
+
+                if let ranges = vm.selectedOCRCharRanges[block.id] {
+                    for range in PinSessionViewModel.normalizedDisjointRanges(ranges) {
+                        guard let selRect = ocrSelectionRect(for: block, range: range, in: imgRect)?.insetBy(dx: -1, dy: -1) else { continue }
+                        let selPath = CGPath(roundedRect: selRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+                        ctx.addPath(selPath)
+                        ctx.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.36).cgColor)
+                        ctx.fillPath()
+                        ctx.addPath(selPath)
+                        ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.95).cgColor)
+                        ctx.setLineWidth(1.5)
+                        ctx.strokePath()
+                    }
+                }
+            }
+            if ocrDragAnchorChar == nil, let marquee = ocrSelectionMarqueeRect() {
+                let path = CGPath(roundedRect: marquee, cornerWidth: 2, cornerHeight: 2, transform: nil)
+                ctx.addPath(path)
+                ctx.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor)
+                ctx.fillPath()
+                ctx.addPath(path)
+                ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
 
         // 2b. Highlight selected committed text annotation OR active inline text field (using neutral system-blue dash, never text color!)
         let accent = NSColor(calibratedRed: 0.15, green: 0.62, blue: 1.0, alpha: 0.95)

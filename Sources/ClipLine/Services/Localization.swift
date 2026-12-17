@@ -593,6 +593,22 @@ enum L10n {
         }
     }
 
+    static var toastOCROverlayReady: String {
+        switch AppLanguage.current {
+        case .en: return "OCR copied — click or drag to select text (Esc to exit)"
+        case .zhHans: return "OCR 已复制 — 点击或框选局部文字（Esc 退出）"
+        }
+    }
+
+    static func toastOCRSelectionCopied(count: Int, lang: AppLanguage = .current) -> String {
+        switch lang {
+        case .en:
+            return count == 1 ? "Selected text copied" : "Copied \(count) text blocks"
+        case .zhHans:
+            return count == 1 ? "已复制选中文字" : "已复制选中的 \(count) 段文字"
+        }
+    }
+
     static var toastUnableToReadImage: String {
         switch AppLanguage.current {
         case .en: return "Unable to read image"
@@ -691,6 +707,13 @@ enum L10n {
     }
 
     // MARK: - Global Shortcut Settings
+
+    static var shortcutMenuPermissionNeeded: String {
+        switch AppLanguage.current {
+        case .en: return "Screen Recording Permission Required…"
+        case .zhHans: return "需要屏幕录制权限 — 前往设置…"
+        }
+    }
 
     static var shortcutMenuCapture: String {
         switch AppLanguage.current {
