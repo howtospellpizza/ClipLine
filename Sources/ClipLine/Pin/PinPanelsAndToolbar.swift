@@ -218,13 +218,15 @@ struct PinToolbarView: View {
             .opacity(vm.canRedo ? 1 : 0.38)
             .toolbarTooltip(L10n.toolbarRedoTooltip, vm: vm)
 
-            Button(action: { vm.toggleUniversalCropMode() }) {
-                Image(systemName: "crop")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 26, height: 26)
+            if !vm.canAdjustCrop || vm.isUniversalCropActive {
+                Button(action: { vm.toggleUniversalCropMode() }) {
+                    Image(systemName: "crop")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(ToolbarIconButtonStyle(isActive: vm.isUniversalCropActive))
+                .toolbarTooltip(L10n.toolbarCropTooltip, vm: vm)
             }
-            .buttonStyle(ToolbarIconButtonStyle(isActive: vm.isUniversalCropActive))
-            .toolbarTooltip(L10n.toolbarCropTooltip, vm: vm)
 
             Button(action: { vm.toggleOCROverlayOrRunOCR() }) {
                 Image(systemName: "text.viewfinder")
