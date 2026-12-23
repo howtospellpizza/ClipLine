@@ -29,6 +29,8 @@ struct ScrollingImageStitcher {
     let maxTotalPixelHeight: Int
     private(set) var accumulatedCGImage: CGImage
     private(set) var frameCount: Int = 1
+    private(set) var isViewportAtTop: Bool = true
+    private(set) var isViewportAtBottom: Bool = true
     private var accumulatedRowSignatures: [RowSignature]
     private var lastEvaluatedFrameSignatures: [RowSignature]? = nil
     private var lastEvaluatedTerminalResult: ScrollingStitchResult? = nil
@@ -134,6 +136,8 @@ struct ScrollingImageStitcher {
             )
             if Task.isCancelled { return .skippedNoOverlap }
             if zeroShiftError < 1.8 {
+                isViewportAtBottom = true
+                isViewportAtTop = (accH <= frameH)
                 return cacheTerminalResult(
                     .unchanged,
                     directionHint: directionHint,
@@ -283,7 +287,9 @@ struct ScrollingImageStitcher {
                 maxVerificationRowsOverride: verificationBudgetOverride
             )
             switch replayResult {
-            case .matched:
+            case .matched(let viewportTopInAcc):
+                isViewportAtTop = (viewportTopInAcc <= 2)
+                isViewportAtBottom = (viewportTopInAcc + frameH >= accH - 2)
                 return cacheTerminalResult(
                     .unchanged,
                     directionHint: directionHint,
@@ -404,6 +410,8 @@ struct ScrollingImageStitcher {
                     contentsOf: nextRows[contiguousStart..<(contiguousStart + contiguousHeight)],
                     at: 0
                 )
+                isViewportAtTop = true
+                isViewportAtBottom = (newTotalH <= frameH)
                 frameCount += 1
                 lastEvaluatedDirectionalPair = nil
                 _ = cacheTerminalResult(
@@ -464,6 +472,8 @@ struct ScrollingImageStitcher {
             prependedSignatures.append(contentsOf: nextRows[0..<headerCut])
             prependedSignatures.append(contentsOf: nextRows[docStartInNext..<(docStartInNext + availableNewHeight)])
             accumulatedRowSignatures.insert(contentsOf: prependedSignatures, at: 0)
+            isViewportAtTop = true
+            isViewportAtBottom = (newTotalH <= frameH)
             frameCount += 1
             lastEvaluatedDirectionalPair = nil
             _ = cacheTerminalResult(
@@ -502,6 +512,8 @@ struct ScrollingImageStitcher {
             accumulatedRowSignatures.append(
                 contentsOf: nextRows[sliceStartInNext..<(sliceStartInNext + sliceHeightInNext)]
             )
+            isViewportAtBottom = true
+            isViewportAtTop = (newTotalH <= frameH)
             frameCount += 1
             lastEvaluatedDirectionalPair = nil
             _ = cacheTerminalResult(
@@ -580,6 +592,8 @@ struct ScrollingImageStitcher {
             ) else { return false }
             accumulatedCGImage = cropped
             accumulatedRowSignatures.removeLast(removedPixels)
+            isViewportAtBottom = true
+            isViewportAtTop = (newAccH <= newH)
         case .top:
             guard let cropped = accumulatedCGImage.cropping(
                 to: CGRect(x: 0, y: removedPixels, width: accumulatedCGImage.width, height: newAccH)
@@ -587,6 +601,8 @@ struct ScrollingImageStitcher {
             accumulatedCGImage = cropped
             accumulatedRowSignatures.removeFirst(removedPixels)
             stickyTopHeaderRowCount = nil
+            isViewportAtTop = true
+            isViewportAtBottom = (newAccH <= newH)
         }
 
         lastEvaluatedDirectionalPair = nil
@@ -727,6 +743,8 @@ struct ScrollingImageStitcher {
             accumulatedRowSignatures.append(
                 contentsOf: expandedRows[sliceStartInExpanded..<(sliceStartInExpanded + sliceHeightInExpanded)]
             )
+            isViewportAtBottom = true
+            isViewportAtTop = (newTotalH <= newH)
             frameCount += 1
             lastEvaluatedDirectionalPair = nil
             _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: expandedRows)
@@ -775,6 +793,8 @@ struct ScrollingImageStitcher {
                 at: 0
             )
             stickyTopHeaderRowCount = nil
+            isViewportAtTop = true
+            isViewportAtBottom = (newTotalH <= newH)
             frameCount += 1
             lastEvaluatedDirectionalPair = nil
             _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: expandedRows)
@@ -1414,7 +1434,7 @@ struct ScrollingImageStitcher {
     }
 
     private enum ReplayLookupResult {
-        case matched
+        case matched(viewportTopInAcc: Int)
         case notMatched
         case budgetExhausted
         case cancelled
@@ -1547,7 +1567,7 @@ struct ScrollingImageStitcher {
                 length: interiorLen,
                 meanMAD: score.mad
             ) {
-                return .matched
+                return .matched(viewportTopInAcc: cand.offset - topMargin)
             }
         }
         return .notMatched
@@ -1994,6 +2014,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
                         previewImage = stitcher.currentNSImage
                         pointHeight = Int(stitcher.currentPointSize.height.rounded())
                     }
+                    updateEdgeHandleVisibility()
                 }
                 resetAccumulatedScrollDelta()
                 lastSampleSkippedOverlap = false
@@ -2334,6 +2355,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
                 finishCapture()
             }
         }
+        updateEdgeHandleVisibility()
     }
 
     @discardableResult
@@ -2398,6 +2420,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
                             previewImage = stitcher.currentNSImage
                             pointHeight = Int(stitcher.currentPointSize.height.rounded())
                         }
+                        updateEdgeHandleVisibility()
                         lastSampleFailed = false
                         resetAccumulatedScrollDelta()
                         lastSampleSkippedOverlap = false
@@ -2650,6 +2673,21 @@ final class ScrollingCaptureSessionController: ObservableObject {
     private func setupEdgeHandlePanels() {
         bottomHandlePanel = makeEdgeHandlePanel(edge: .bottom)
         topHandlePanel = makeEdgeHandlePanel(edge: .top)
+        updateEdgeHandleVisibility()
+    }
+
+    private func updateEdgeHandleVisibility() {
+        guard !isFinished else { return }
+        if stitcher.isViewportAtTop {
+            topHandlePanel?.orderFrontRegardless()
+        } else {
+            topHandlePanel?.orderOut(nil)
+        }
+        if stitcher.isViewportAtBottom {
+            bottomHandlePanel?.orderFrontRegardless()
+        } else {
+            bottomHandlePanel?.orderOut(nil)
+        }
     }
 
     private func updateBorderAndHandlePanels(for rect: NSRect) {

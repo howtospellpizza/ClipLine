@@ -3420,6 +3420,12 @@ private func runVerticalResizeScrollingCaptureTests(_ t: TestHarness) async {
 
         let sampleTask = asyncSession.sampleNextFrameIfChanged()
         await sampleTask?.value
+        let handlesAfterDownScroll = (asyncSession.topHandlePanel?.isVisible == false) &&
+            (asyncSession.bottomHandlePanel?.isVisible == true)
+        t.check(
+            handlesAfterDownScroll,
+            "Scrolling downward hides the inactive top handle while keeping the active bottom handle visible"
+        )
         asyncSession.beginVerticalResize(edge: .bottom)
         asyncSession.updateVerticalResize(edge: .bottom, deltaY: -30)
         let resizeTask = asyncSession.finishVerticalResize(edge: .bottom, deltaY: -30)
