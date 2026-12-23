@@ -21,6 +21,11 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private var resizeStartMouseScreen: NSPoint = .zero
     private var resizeStartCropRect: NSRect = .zero
 
+    private var isDraggingUniversalCrop: Bool = false
+    private var universalCropDragHandle: PinSessionViewModel.ResizeHandle? = nil
+    private var universalCropDragStartViewPoint: NSPoint = .zero
+    private var universalCropStartNormRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+
     private var draggingTextAnnotationID: UUID?
     private var textDragStartMouseView: NSPoint = .zero
     private var textDragStartNormalizedPoints: [CGPoint] = []
@@ -41,6 +46,8 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         resizingAnnotationID = nil
         activeAnnotationCornerHandle = nil
         annotationResizeDidChange = false
+        isDraggingUniversalCrop = false
+        universalCropDragHandle = nil
     }
 
     private var isDraggingPendingField: Bool = false
@@ -515,51 +522,13 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     /// The 8 handle positions in view coordinates (bottom-left origin)
     func handlePointsInView() -> [(PinSessionViewModel.ResizeHandle, NSPoint)] {
-        let r = imageRectInView
-        return [
-            (.topLeft, NSPoint(x: r.minX, y: r.maxY)),
-            (.topCenter, NSPoint(x: r.midX, y: r.maxY)),
-            (.topRight, NSPoint(x: r.maxX, y: r.maxY)),
-            (.middleLeft, NSPoint(x: r.minX, y: r.midY)),
-            (.middleRight, NSPoint(x: r.maxX, y: r.midY)),
-            (.bottomLeft, NSPoint(x: r.minX, y: r.minY)),
-            (.bottomCenter, NSPoint(x: r.midX, y: r.minY)),
-            (.bottomRight, NSPoint(x: r.maxX, y: r.minY))
-        ]
+        handlePoints(for: imageRectInView)
     }
 
     /// Hit-tests the 8 resize handles AND 4 border edges in view coordinates
     func hitTestResizeHandle(viewPoint: NSPoint) -> PinSessionViewModel.ResizeHandle? {
         guard vm.canAdjustCrop, vm.activeTool == nil else { return nil }
-
-        // 1. Check the 8 handle dots with a generous 15pt radius
-        let handleRadius: CGFloat = 15.0
-        var bestHandle: PinSessionViewModel.ResizeHandle? = nil
-        var bestDist: CGFloat = .greatestFiniteMagnitude
-
-        for (handle, pt) in handlePointsInView() {
-            let d = hypot(viewPoint.x - pt.x, viewPoint.y - pt.y)
-            if d <= handleRadius && d < bestDist {
-                bestDist = d
-                bestHandle = handle
-            }
-        }
-        if let found = bestHandle {
-            return found
-        }
-
-        // 2. Also allow grabbing anywhere along the 4 edges (within 8pt of the border)
-        let r = imageRectInView
-        let edgeTol: CGFloat = 8.0
-        let inX = viewPoint.x >= r.minX - edgeTol && viewPoint.x <= r.maxX + edgeTol
-        let inY = viewPoint.y >= r.minY - edgeTol && viewPoint.y <= r.maxY + edgeTol
-
-        if inX && abs(viewPoint.y - r.maxY) <= edgeTol { return .topCenter }
-        if inX && abs(viewPoint.y - r.minY) <= edgeTol { return .bottomCenter }
-        if inY && abs(viewPoint.x - r.minX) <= edgeTol { return .middleLeft }
-        if inY && abs(viewPoint.x - r.maxX) <= edgeTol { return .middleRight }
-
-        return nil
+        return hitTestHandles(for: imageRectInView, viewPoint: viewPoint, edgeTol: 8.0)
     }
 
     override func updateTrackingAreas() {
@@ -575,8 +544,25 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         trackingArea = area
     }
 
+    private func addHandleCursorRects(for r: NSRect) {
+        addCursorRect(NSRect(x: r.minX + 12, y: r.maxY - 7, width: max(0, r.width - 24), height: 14), cursor: DirectionalCursor.northSouth)
+        addCursorRect(NSRect(x: r.minX + 12, y: r.minY - 7, width: max(0, r.width - 24), height: 14), cursor: DirectionalCursor.northSouth)
+        addCursorRect(NSRect(x: r.minX - 7, y: r.minY + 12, width: 14, height: max(0, r.height - 24)), cursor: DirectionalCursor.eastWest)
+        addCursorRect(NSRect(x: r.maxX - 7, y: r.minY + 12, width: 14, height: max(0, r.height - 24)), cursor: DirectionalCursor.eastWest)
+        for (handle, pt) in handlePoints(for: r) {
+            let hRect = NSRect(x: pt.x - 14, y: pt.y - 14, width: 28, height: 28)
+            addCursorRect(hRect, cursor: handle.cursor)
+        }
+    }
+
     override func resetCursorRects() {
         super.resetCursorRects()
+        if vm.isUniversalCropActive {
+            let r = universalCropViewRect()
+            addCursorRect(r, cursor: .openHand)
+            addHandleCursorRects(for: r)
+            return
+        }
         for item in vm.annotations {
             if let rect = textAnnotationHitRectInView(item) {
                 addCursorRect(rect, cursor: NSCursor.openHand)
@@ -590,19 +576,7 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             addCursorRect(hRect, cursor: handle.cursor)
         }
         guard vm.canAdjustCrop, vm.activeTool == nil else { return }
-
-        let r = imageRectInView
-        // Edge cursor rects
-        addCursorRect(NSRect(x: r.minX + 12, y: r.maxY - 7, width: max(0, r.width - 24), height: 14), cursor: DirectionalCursor.northSouth)
-        addCursorRect(NSRect(x: r.minX + 12, y: r.minY - 7, width: max(0, r.width - 24), height: 14), cursor: DirectionalCursor.northSouth)
-        addCursorRect(NSRect(x: r.minX - 7, y: r.minY + 12, width: 14, height: max(0, r.height - 24)), cursor: DirectionalCursor.eastWest)
-        addCursorRect(NSRect(x: r.maxX - 7, y: r.minY + 12, width: 14, height: max(0, r.height - 24)), cursor: DirectionalCursor.eastWest)
-
-        // 8 handle cursor rects (28x28 each, overrides edges at corners/midpoints)
-        for (handle, pt) in handlePointsInView() {
-            let hRect = NSRect(x: pt.x - 14, y: pt.y - 14, width: 28, height: 28)
-            addCursorRect(hRect, cursor: handle.cursor)
-        }
+        addHandleCursorRects(for: imageRectInView)
     }
 
     private func normalizedRectToViewRect(_ r: CGRect, in imgRect: NSRect) -> NSRect {
@@ -611,6 +585,50 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         let w = r.width * imgRect.width
         let h = r.height * imgRect.height
         return NSRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func handlePoints(for r: NSRect) -> [(PinSessionViewModel.ResizeHandle, NSPoint)] {
+        [
+            (.topLeft, NSPoint(x: r.minX, y: r.maxY)),
+            (.topCenter, NSPoint(x: r.midX, y: r.maxY)),
+            (.topRight, NSPoint(x: r.maxX, y: r.maxY)),
+            (.middleLeft, NSPoint(x: r.minX, y: r.midY)),
+            (.middleRight, NSPoint(x: r.maxX, y: r.midY)),
+            (.bottomLeft, NSPoint(x: r.minX, y: r.minY)),
+            (.bottomCenter, NSPoint(x: r.midX, y: r.minY)),
+            (.bottomRight, NSPoint(x: r.maxX, y: r.minY))
+        ]
+    }
+
+    private func universalCropViewRect() -> NSRect {
+        normalizedRectToViewRect(vm.universalCropNormalizedRect, in: imageRectInView)
+    }
+
+    private func hitTestHandles(for r: NSRect, viewPoint: NSPoint, edgeTol: CGFloat = 9.0) -> PinSessionViewModel.ResizeHandle? {
+        let handleRadius: CGFloat = 15.0
+        var bestHandle: PinSessionViewModel.ResizeHandle? = nil
+        var bestDist: CGFloat = .greatestFiniteMagnitude
+        for (handle, pt) in handlePoints(for: r) {
+            let d = hypot(viewPoint.x - pt.x, viewPoint.y - pt.y)
+            if d <= handleRadius && d < bestDist {
+                bestDist = d
+                bestHandle = handle
+            }
+        }
+        if let best = bestHandle { return best }
+
+        let inX = viewPoint.x >= r.minX - edgeTol && viewPoint.x <= r.maxX + edgeTol
+        let inY = viewPoint.y >= r.minY - edgeTol && viewPoint.y <= r.maxY + edgeTol
+        if inX && abs(viewPoint.y - r.maxY) <= edgeTol { return .topCenter }
+        if inX && abs(viewPoint.y - r.minY) <= edgeTol { return .bottomCenter }
+        if inY && abs(viewPoint.x - r.minX) <= edgeTol { return .middleLeft }
+        if inY && abs(viewPoint.x - r.maxX) <= edgeTol { return .middleRight }
+        return nil
+    }
+
+    private func hitTestUniversalCropHandle(viewPoint: NSPoint) -> PinSessionViewModel.ResizeHandle? {
+        guard vm.isUniversalCropActive else { return nil }
+        return hitTestHandles(for: universalCropViewRect(), viewPoint: viewPoint)
     }
 
     private func ocrBlockViewRect(_ block: OCRTextBlock, in imgRect: NSRect) -> NSRect {
@@ -691,6 +709,24 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     private func updateCursorForViewPoint(_ pt: NSPoint) {
+        if isDraggingUniversalCrop && vm.isUniversalCropActive {
+            if let handle = universalCropDragHandle {
+                handle.cursor.set()
+            } else {
+                NSCursor.closedHand.set()
+            }
+            return
+        }
+        if vm.isUniversalCropActive {
+            if let handle = hitTestUniversalCropHandle(viewPoint: pt) {
+                handle.cursor.set()
+            } else if universalCropViewRect().contains(pt) {
+                NSCursor.openHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            return
+        }
         if let handle = activeResizeHandle {
             handle.cursor.set()
             return
@@ -739,7 +775,7 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if activeResizeHandle == nil {
+        if activeResizeHandle == nil && !isDraggingUniversalCrop {
             NSCursor.arrow.set()
         }
     }
@@ -752,6 +788,31 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         window?.makeKeyAndOrderFront(nil)
         let pt = convert(event.locationInWindow, from: nil)
         let screenPt = NSEvent.mouseLocation
+
+        if vm.isUniversalCropActive {
+            if let handle = hitTestUniversalCropHandle(viewPoint: pt) {
+                isDraggingUniversalCrop = true
+                universalCropDragHandle = handle
+                universalCropDragStartViewPoint = pt
+                universalCropStartNormRect = vm.universalCropNormalizedRect
+                handle.cursor.set()
+                return
+            }
+            let cropViewRect = universalCropViewRect()
+            if cropViewRect.contains(pt) {
+                if event.clickCount == 2 {
+                    vm.commitUniversalCrop()
+                    return
+                }
+                isDraggingUniversalCrop = true
+                universalCropDragHandle = nil
+                universalCropDragStartViewPoint = pt
+                universalCropStartNormRect = vm.universalCropNormalizedRect
+                NSCursor.closedHand.set()
+                return
+            }
+            return
+        }
 
         // 0. If an inline text field is currently open, touching/dragging ANYWHERE on the text box repositions it BEFORE pressing Enter
         if let fieldRect = pendingFieldHitRect(), fieldRect.contains(pt),
@@ -1016,6 +1077,27 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             return
         }
 
+        if isDraggingUniversalCrop && vm.isUniversalCropActive {
+            let pt = convert(event.locationInWindow, from: nil)
+            let img = imageRectInView
+            let dxNorm = (pt.x - universalCropDragStartViewPoint.x) / max(1, img.width)
+            // View Y is bottom-left; normalized crop Y is top-left -> negate dy!
+            let dyNorm = -(pt.y - universalCropDragStartViewPoint.y) / max(1, img.height)
+            vm.universalCropNormalizedRect = PinSessionViewModel.adjustedUniversalCropRect(
+                from: universalCropStartNormRect,
+                handle: universalCropDragHandle,
+                deltaNormalized: CGPoint(x: dxNorm, y: dyNorm),
+                baseSize: vm.baseSize
+            )
+            if let handle = universalCropDragHandle {
+                handle.cursor.set()
+            } else {
+                NSCursor.closedHand.set()
+            }
+            needsDisplay = true
+            return
+        }
+
         if let handle = activeResizeHandle {
             handle.cursor.set()
             vm.applyResize(
@@ -1213,6 +1295,15 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             return
         }
 
+        if isDraggingUniversalCrop {
+            isDraggingUniversalCrop = false
+            universalCropDragHandle = nil
+            window?.invalidateCursorRects(for: self)
+            updateCursorForViewPoint(pt)
+            needsDisplay = true
+            return
+        }
+
         if activeResizeHandle != nil {
             activeResizeHandle = nil
             vm.finishResize()
@@ -1343,6 +1434,7 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard !vm.isUniversalCropActive else { return }
         let pt = convert(event.locationInWindow, from: nil)
         guard imageRectInView.contains(pt) else { return }
         if let hitIdx = hitTestTextAnnotationIndex(viewPoint: pt) {
@@ -1350,6 +1442,82 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             vm.commitPendingText()
             _ = vm.removeAnnotation(id: targetID)
         }
+    }
+
+    private func drawHandleDots(for rect: NSRect, in ctx: CGContext, accent: NSColor) {
+        for (_, pt) in handlePoints(for: rect) {
+            let dotRect = CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9.0, height: 9.0)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 2.5, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: dotRect)
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.setStrokeColor(accent.cgColor)
+            ctx.setLineWidth(1.8)
+            ctx.strokeEllipse(in: dotRect)
+            ctx.restoreGState()
+        }
+    }
+
+    private func drawUniversalCropOverlay(in ctx: CGContext, imgRect: NSRect, accent: NSColor) {
+        let cropRect = universalCropViewRect()
+
+        // Dim outside cropRect using even-odd fill
+        ctx.saveGState()
+        let maskPath = CGMutablePath()
+        maskPath.addRect(imgRect)
+        maskPath.addRect(cropRect)
+        ctx.addPath(maskPath)
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.48).cgColor)
+        ctx.fillPath(using: .evenOdd)
+        ctx.restoreGState()
+
+        // Subtle rule-of-thirds grid inside cropRect
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+        ctx.setLineWidth(0.75)
+        for i in 1...2 {
+            let frac = CGFloat(i) / 3.0
+            let gx = cropRect.minX + cropRect.width * frac
+            let gy = cropRect.minY + cropRect.height * frac
+            ctx.move(to: CGPoint(x: gx, y: cropRect.minY))
+            ctx.addLine(to: CGPoint(x: gx, y: cropRect.maxY))
+            ctx.move(to: CGPoint(x: cropRect.minX, y: gy))
+            ctx.addLine(to: CGPoint(x: cropRect.maxX, y: gy))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Crisp crop border + 8 handles
+        ctx.saveGState()
+        ctx.setStrokeColor(accent.cgColor)
+        ctx.setLineWidth(1.8)
+        ctx.stroke(cropRect)
+        ctx.restoreGState()
+
+        drawHandleDots(for: cropRect, in: ctx, accent: accent)
+
+        // Live crop dimensions badge
+        let ptSize = vm.universalCropPointSize
+        let dimText = "\(Int(ptSize.width)) × \(Int(ptSize.height))"
+        let dimAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let sz = (dimText as NSString).size(withAttributes: dimAttrs)
+        let pillW = sz.width + 12
+        let pillH = sz.height + 5
+        let pillX = max(imgRect.minX + 4, min(imgRect.maxX - pillW - 4, cropRect.minX + 6))
+        let pillY = max(imgRect.minY + 4, min(imgRect.maxY - pillH - 4, cropRect.maxY - pillH - 6))
+        let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+        ctx.saveGState()
+        ctx.addPath(CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil))
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.76).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+        (dimText as NSString).draw(at: NSPoint(x: pillRect.minX + 6, y: pillRect.minY + 2.5), withAttributes: dimAttrs)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1510,21 +1678,10 @@ final class PinCanvasNSView: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         ctx.restoreGState()
 
         // 4. Draw 8 resize handle circles when in crop-adjust mode
-        if isCropActive {
-            for (_, pt) in handlePointsInView() {
-                let dotRect = CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9.0, height: 9.0)
-                ctx.saveGState()
-                ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 2.5, color: NSColor.black.withAlphaComponent(0.38).cgColor)
-                ctx.setFillColor(NSColor.white.cgColor)
-                ctx.fillEllipse(in: dotRect)
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                ctx.setStrokeColor(accent.cgColor)
-                ctx.setLineWidth(1.8)
-                ctx.strokeEllipse(in: dotRect)
-                ctx.restoreGState()
-            }
+        if vm.isUniversalCropActive {
+            drawUniversalCropOverlay(in: ctx, imgRect: imgRect, accent: accent)
+        } else if isCropActive {
+            drawHandleDots(for: imgRect, in: ctx, accent: accent)
         }
 
         // 5. Draw Toast or Zoom badge if present

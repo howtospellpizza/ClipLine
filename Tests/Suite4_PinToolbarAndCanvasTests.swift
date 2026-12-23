@@ -1361,4 +1361,132 @@ func runSuite4PinToolbarAndCanvasTests(_ t: TestHarness, testPasteboard: NSPaste
         )
     }
 
+    // Verify 4I: Universal Inward Crop (works on long screenshots / clipboard Pins with Undo & Redo)
+    do {
+        // 1. Clamped crop rect math (resize + move + minCropPoints)
+        let startNorm = CGRect(x: 0.1, y: 0.2, width: 0.8, height: 0.6)
+        let shrunk = PinSessionViewModel.adjustedUniversalCropRect(
+            from: startNorm,
+            handle: .topLeft,
+            deltaNormalized: CGPoint(x: 0.9, y: 0.9),
+            baseSize: NSSize(width: 240, height: 240),
+            minCropPoints: 24.0
+        )
+        let moved = PinSessionViewModel.adjustedUniversalCropRect(
+            from: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5),
+            handle: nil,
+            deltaNormalized: CGPoint(x: 0.8, y: -0.8),
+            baseSize: NSSize(width: 240, height: 240)
+        )
+        t.check(
+            abs(shrunk.width - 0.1) < 0.001 &&
+            abs(shrunk.height - 0.1) < 0.001 &&
+            abs(moved.minX - 0.5) < 0.001 &&
+            abs(moved.minY - 0.0) < 0.001 &&
+            abs(moved.width - 0.5) < 0.001 &&
+            abs(moved.height - 0.5) < 0.001,
+            "PinSessionViewModel.adjustedUniversalCropRect enforces minCropPoints and [0,1] bounds for handle resize and interior drag"
+        )
+
+        // 2. Lossless 2x Retina crop preserves exact native pixel density & point size
+        let retinaBaseSize = NSSize(width: 200, height: 400)
+        guard let rep2x = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 400,
+            pixelsHigh: 800,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            t.check(false, "Created 2x Retina bitmap for universal crop test")
+            return
+        }
+        rep2x.size = retinaBaseSize
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep2x)
+        NSColor.systemBlue.setFill()
+        NSRect(origin: .zero, size: retinaBaseSize).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let retinaImg = NSImage(size: retinaBaseSize)
+        retinaImg.addRepresentation(rep2x)
+
+        let cropped2x = PinSessionViewModel.cropImageLossless(
+            retinaImg,
+            normalizedTopLeftRect: CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.25)
+        )
+        let croppedRep = cropped2x?.representations.first as? NSBitmapImageRep
+        t.check(
+            cropped2x?.size == NSSize(width: 100, height: 100) &&
+            croppedRep?.pixelsWide == 200 &&
+            croppedRep?.pixelsHigh == 200,
+            "PinSessionViewModel.cropImageLossless preserves native 2x Retina pixel density and exact logical point size"
+        )
+
+        // 3. Annotation remapping & counter resequencing
+        let c1Out = PinAnnotation(tool: .counter, color: .systemRed, lineWidth: 28, points: [CGPoint(x: 0.05, y: 0.05)], text: "1")
+        let c2In = PinAnnotation(tool: .counter, color: .systemRed, lineWidth: 28, points: [CGPoint(x: 0.5, y: 0.5)], text: "2")
+        let remapped = PinSessionViewModel.remapAnnotations(
+            [c1Out, c2In],
+            toNormalizedCrop: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        )
+        t.check(
+            remapped.count == 1 &&
+            remapped[0].text == "1" &&
+            abs((remapped[0].points.first?.x ?? -1) - 0.5) < 0.001 &&
+            abs((remapped[0].points.first?.y ?? -1) - 0.5) < 0.001,
+            "PinSessionViewModel.remapAnnotations transforms coordinates into cropped space, prunes out-of-bounds items, and resequences counters"
+        )
+
+        // 4. Full PinFloatingPanel K / Esc / Return / Undo / Redo flow on a non-fullscreen Pin (e.g. long screenshot / clipboard image)
+        let cropVM = PinSessionViewModel(image: retinaImg)
+        cropVM.annotations.append(c1Out)
+        cropVM.annotations.append(c2In)
+        let cropPanelFrame = PinSessionViewModel.panelFrameForImageScreenRect(NSRect(x: 100, y: 100, width: 200, height: 400))
+        daemon.presentPinPanel(vm: cropVM, frame: cropPanelFrame)
+        if let cropPanel = cropVM.hostingPanel,
+           let kEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: cropPanel.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40),
+           let escEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: cropPanel.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53),
+           let retEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: cropPanel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) {
+            cropPanel.keyDown(with: kEvent)
+            let enteredCrop = cropVM.isUniversalCropActive
+            cropPanel.keyDown(with: escEvent)
+            let cancelledWithoutClosing = !cropVM.isUniversalCropActive && !cropVM.isClosed && cropPanel.isVisible
+
+            cropPanel.keyDown(with: kEvent)
+            cropVM.universalCropNormalizedRect = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+            cropPanel.keyDown(with: retEvent)
+            let committedSize = cropVM.baseSize
+            let committedCount = cropVM.annotations.count
+            let stillOpenAfterCommit = !cropVM.isUniversalCropActive && !cropVM.isClosed && cropPanel.isVisible
+
+            cropVM.undo()
+            let undoneSize = cropVM.baseSize
+            let undoneCount = cropVM.annotations.count
+
+            cropVM.redo()
+            let redoneSize = cropVM.baseSize
+            let redoneCount = cropVM.annotations.count
+
+            cropPanel.onClosePanel?()
+            t.check(
+                enteredCrop &&
+                cancelledWithoutClosing &&
+                stillOpenAfterCommit &&
+                committedSize == NSSize(width: 100, height: 200) &&
+                committedCount == 1 &&
+                undoneSize == retinaBaseSize &&
+                undoneCount == 2 &&
+                redoneSize == NSSize(width: 100, height: 200) &&
+                redoneCount == 1,
+                "Universal crop supports K/Esc/Return shortcuts without closing Pin, crops losslessly, and integrates cleanly with Undo/Redo"
+            )
+        } else {
+            t.check(false, "Constructed PinFloatingPanel and key events for universal crop test")
+        }
+    }
+
 }

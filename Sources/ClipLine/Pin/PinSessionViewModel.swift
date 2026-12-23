@@ -172,6 +172,8 @@ final class PinSessionViewModel: ObservableObject {
     let captureScaleFactor: CGFloat
     @Published var cropScreenRect: NSRect?
     @Published var hasMovedWindow: Bool = false
+    @Published var isUniversalCropActive: Bool = false
+    @Published var universalCropNormalizedRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     @Published var annotations: [PinAnnotation] = [] {
         didSet {
@@ -180,15 +182,28 @@ final class PinSessionViewModel: ObservableObject {
             if isOCROverlayActive { clearOCROverlay() }
         }
     }
+    struct PinUndoSnapshot {
+        let annotations: [PinAnnotation]
+        let baseImage: NSImage
+        let baseSize: NSSize
+        let scale: CGFloat
+        let panelFrame: NSRect?
+        let cropScreenRect: NSRect?
+        let hasMovedWindow: Bool
+    }
+
     private(set) var contentRevision: UInt64 = 0
-    private(set) var undoHistory: [[PinAnnotation]] = []
-    private(set) var redoHistory: [[PinAnnotation]] = []
+    private(set) var undoHistory: [PinUndoSnapshot] = []
+    private(set) var redoHistory: [PinUndoSnapshot] = []
     private var hasUsedUndoHistory = false
     @Published var currentDragPoints: [CGPoint] = []
     var isSyncingToolbarFromSelection: Bool = false
     @Published var activeTool: PinAnnotation.Tool? = nil {
         didSet {
             if activeTool != nil {
+                if isUniversalCropActive {
+                    cancelUniversalCropMode()
+                }
                 selectedTextAnnotationID = nil
                 if isPerformingOCR { cancelActiveOCR() }
                 if isOCROverlayActive {
@@ -202,7 +217,10 @@ final class PinSessionViewModel: ObservableObject {
                 regeneratePixelatedImage()
             }
             updateToolbarPanelPosition()
-            hostingPanel?.canvasView?.window?.invalidateCursorRects(for: hostingPanel!.canvasView!)
+            if let cv = hostingPanel?.canvasView {
+                cv.window?.invalidateCursorRects(for: cv)
+                cv.needsDisplay = true
+            }
         }
     }
     @Published var selectedColor: Color = .red {
@@ -382,7 +400,7 @@ final class PinSessionViewModel: ObservableObject {
     }
 
     var canAdjustCrop: Bool {
-        fullScreenCGImage != nil && fullScreenFrame != nil && cropScreenRect != nil && !hasMovedWindow && scale == 1.0 && annotations.isEmpty
+        !isUniversalCropActive && fullScreenCGImage != nil && fullScreenFrame != nil && cropScreenRect != nil && !hasMovedWindow && scale == 1.0 && annotations.isEmpty
     }
 
     /// Computes the exact frame of `hostingPanel` for a given `imageScreenRect`.
@@ -575,9 +593,58 @@ final class PinSessionViewModel: ObservableObject {
         !redoHistory.isEmpty
     }
 
+    private func makeCurrentUndoSnapshot() -> PinUndoSnapshot {
+        PinUndoSnapshot(
+            annotations: annotations,
+            baseImage: baseImage,
+            baseSize: baseSize,
+            scale: scale,
+            panelFrame: hostingPanel?.frame,
+            cropScreenRect: cropScreenRect,
+            hasMovedWindow: hasMovedWindow
+        )
+    }
+
+    private func restoreUndoSnapshot(_ snapshot: PinUndoSnapshot) {
+        let imageChanged = (snapshot.baseImage !== baseImage) || (snapshot.baseSize != baseSize)
+        if isUniversalCropActive {
+            isUniversalCropActive = false
+            universalCropNormalizedRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if imageChanged {
+            baseImage = snapshot.baseImage
+            baseSize = snapshot.baseSize
+            scale = snapshot.scale
+            cropScreenRect = snapshot.cropScreenRect
+            hasMovedWindow = snapshot.hasMovedWindow
+            pixelatedBaseImage = nil
+            if let frame = snapshot.panelFrame, let panel = hostingPanel {
+                panel.setFrame(frame, display: true, animate: false)
+            }
+        }
+        annotations = snapshot.annotations
+        if imageChanged && (activeTool == .mosaic || annotations.contains(where: { $0.tool == .mosaic })) {
+            regeneratePixelatedImage()
+        }
+        if let selID = selectedTextAnnotationID,
+           !annotations.contains(where: { $0.id == selID }) {
+            selectedTextAnnotationID = nil
+        } else {
+            syncToolbarWithSelectedAnnotation()
+        }
+        if let cv = hostingPanel?.canvasView {
+            cv.window?.invalidateCursorRects(for: cv)
+            cv.needsDisplay = true
+        }
+        updateToolbarPanelPosition()
+        CATransaction.commit()
+    }
+
     func recordUndoSnapshot() {
         hasUsedUndoHistory = true
-        undoHistory.append(annotations)
+        undoHistory.append(makeCurrentUndoSnapshot())
         if undoHistory.count > 100 {
             undoHistory.removeFirst()
         }
@@ -675,26 +742,15 @@ final class PinSessionViewModel: ObservableObject {
     func undo() {
         hostingPanel?.canvasView?.cancelActiveAnnotationDrag()
         if let previous = undoHistory.popLast() {
-            redoHistory.append(annotations)
+            redoHistory.append(makeCurrentUndoSnapshot())
             if redoHistory.count > 100 {
                 redoHistory.removeFirst()
             }
-            annotations = previous
-            if let selID = selectedTextAnnotationID,
-               !annotations.contains(where: { $0.id == selID }) {
-                selectedTextAnnotationID = nil
-            } else {
-                syncToolbarWithSelectedAnnotation()
-            }
-            if let cv = hostingPanel?.canvasView {
-                cv.window?.invalidateCursorRects(for: cv)
-                cv.needsDisplay = true
-            }
-            updateToolbarPanelPosition()
+            restoreUndoSnapshot(previous)
             return
         }
         if !hasUsedUndoHistory && !annotations.isEmpty {
-            redoHistory.append(annotations)
+            redoHistory.append(makeCurrentUndoSnapshot())
             if redoHistory.count > 100 {
                 redoHistory.removeFirst()
             }
@@ -717,22 +773,11 @@ final class PinSessionViewModel: ObservableObject {
         hostingPanel?.canvasView?.cancelActiveAnnotationDrag()
         guard let next = redoHistory.popLast() else { return }
         hasUsedUndoHistory = true
-        undoHistory.append(annotations)
+        undoHistory.append(makeCurrentUndoSnapshot())
         if undoHistory.count > 100 {
             undoHistory.removeFirst()
         }
-        annotations = next
-        if let selID = selectedTextAnnotationID,
-           !annotations.contains(where: { $0.id == selID }) {
-            selectedTextAnnotationID = nil
-        } else {
-            syncToolbarWithSelectedAnnotation()
-        }
-        if let cv = hostingPanel?.canvasView {
-            cv.window?.invalidateCursorRects(for: cv)
-            cv.needsDisplay = true
-        }
-        updateToolbarPanelPosition()
+        restoreUndoSnapshot(next)
     }
 
     @discardableResult
@@ -1591,8 +1636,28 @@ final class PinSessionViewModel: ObservableObject {
         }
     }
 
+    /// Dismisses the highest-priority active modal mode (pending text → universal crop → OCR overlay).
+    /// Returns `true` if a modal mode was dismissed, `false` if Escape should close the Pin window.
+    @discardableResult
+    func dismissActiveModalMode() -> Bool {
+        if pendingTextNormalizedPos != nil {
+            cancelPendingTextEditing()
+            return true
+        }
+        if isUniversalCropActive {
+            cancelUniversalCropMode()
+            return true
+        }
+        if isOCROverlayActive {
+            clearOCROverlay()
+            return true
+        }
+        return false
+    }
+
     func runOCR(andTranslate: Bool = false) {
         guard !isPerformingOCR, !isClosed, currentDragPoints.isEmpty else { return }
+        if isUniversalCropActive { cancelUniversalCropMode() }
         commitPendingText()
         guard let composite = renderCompositeImage(),
               let tiff = composite.tiffRepresentation,
@@ -1732,6 +1797,7 @@ final class PinSessionViewModel: ObservableObject {
 
     func runQRCodeScan() {
         guard !isPerformingOCR, !isClosed, currentDragPoints.isEmpty else { return }
+        if isUniversalCropActive { cancelUniversalCropMode() }
         commitPendingText()
         guard let composite = renderCompositeImage(),
               let tiff = composite.tiffRepresentation,
