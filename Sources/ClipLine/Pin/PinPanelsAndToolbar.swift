@@ -123,12 +123,15 @@ struct PinToolbarView: View {
 
         VStack(alignment: .leading, spacing: 6) {
             mainToolbarRow
-            if let styleTool {
+            if vm.isUniversalCropActive {
+                secondaryCropRow
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if let styleTool {
                 secondaryStyleRow(for: styleTool)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .animation(.spring(response: 0.22, dampingFraction: 0.85), value: styleTool != nil)
+        .animation(.spring(response: 0.22, dampingFraction: 0.85), value: vm.isUniversalCropActive || styleTool != nil)
         .overlay(alignment: .bottom) {
             if let tooltip = vm.hoveredToolbarTooltip, !tooltip.isEmpty {
                 Text(tooltip)
@@ -214,6 +217,16 @@ struct PinToolbarView: View {
             .disabled(!vm.canRedo)
             .opacity(vm.canRedo ? 1 : 0.38)
             .toolbarTooltip(L10n.toolbarRedoTooltip, vm: vm)
+
+            if !vm.canAdjustCrop || vm.isUniversalCropActive {
+                Button(action: { vm.toggleUniversalCropMode() }) {
+                    Image(systemName: "crop")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(ToolbarIconButtonStyle(isActive: vm.isUniversalCropActive))
+                .toolbarTooltip(L10n.toolbarCropTooltip, vm: vm)
+            }
 
             Button(action: { vm.toggleOCROverlayOrRunOCR() }) {
                 Image(systemName: "text.viewfinder")
@@ -321,6 +334,50 @@ struct PinToolbarView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
         )
         .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 3)
+    }
+
+    private var secondaryCropRow: some View {
+        let ptSize = vm.universalCropPointSize
+        return HStack(spacing: 8) {
+            Image(systemName: "crop")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.accentColor)
+            Text("\(Int(ptSize.width)) × \(Int(ptSize.height)) pt")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundColor(.secondary)
+
+            Divider().frame(height: 14).opacity(0.6)
+
+            Button(action: { vm.cancelUniversalCropMode() }) {
+                Text(L10n.cropCancelButton)
+                    .font(.system(size: 11, weight: .medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+            }
+            .buttonStyle(ToolbarSecondaryPillButtonStyle())
+
+            Button(action: { vm.commitUniversalCrop() }) {
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                    Text(L10n.cropApplyButton)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+            }
+            .buttonStyle(ToolbarAccentPillButtonStyle())
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .fixedSize()
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 2)
     }
 
     private func secondaryStyleRow(for styleTool: PinAnnotation.Tool) -> some View {
@@ -598,12 +655,7 @@ final class PinToolbarPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if let vm = viewModel, vm.pendingTextNormalizedPos != nil {
-            vm.cancelPendingTextEditing()
-            return
-        }
-        if let vm = viewModel, vm.isOCROverlayActive {
-            vm.clearOCROverlay()
+        if let vm = viewModel, vm.dismissActiveModalMode() {
             return
         }
         onEscape?()
@@ -646,12 +698,7 @@ final class PinFloatingPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if let vm = viewModel, vm.pendingTextNormalizedPos != nil {
-            vm.cancelPendingTextEditing()
-            return
-        }
-        if let vm = viewModel, vm.isOCROverlayActive {
-            vm.clearOCROverlay()
+        if let vm = viewModel, vm.dismissActiveModalMode() {
             return
         }
         onClosePanel?()
@@ -696,14 +743,17 @@ final class PinFloatingPanel: NSPanel {
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
         if event.keyCode == 53 {
-            if vm.isOCROverlayActive {
-                vm.clearOCROverlay()
+            if vm.dismissActiveModalMode() {
                 return
             }
             onClosePanel?()
             return
         }
         if event.keyCode == 36 || event.keyCode == 76 {
+            if vm.isUniversalCropActive {
+                vm.commitUniversalCrop()
+                return
+            }
             if vm.copyToClipboard() {
                 onClosePanel?()
             }
@@ -744,6 +794,10 @@ final class PinFloatingPanel: NSPanel {
             return
         }
         let unmodifiedLetter = flags.intersection([.command, .option, .control]).isEmpty
+        if unmodifiedLetter && chars == "k" {
+            vm.toggleUniversalCropMode()
+            return
+        }
         if unmodifiedLetter && chars == "o" {
             vm.toggleOCROverlayOrRunOCR()
             return

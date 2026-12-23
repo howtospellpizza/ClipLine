@@ -1098,4 +1098,25 @@ enum L10n {
         case .zhHans: return "可拖动上下边缘手柄扩展截取范围"
         }
     }
+
+    static var toolbarCropTooltip: String {
+        switch AppLanguage.current {
+        case .en: return "Crop Image (K)"
+        case .zhHans: return "二次裁切 (K)"
+        }
+    }
+
+    static var cropApplyButton: String {
+        switch AppLanguage.current {
+        case .en: return "Apply (↩)"
+        case .zhHans: return "应用裁切 (↩)"
+        }
+    }
+
+    static var cropCancelButton: String {
+        switch AppLanguage.current {
+        case .en: return "Cancel (Esc)"
+        case .zhHans: return "取消 (Esc)"
+        }
+    }
 }
