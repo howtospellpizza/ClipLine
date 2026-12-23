@@ -3194,9 +3194,331 @@ func runSuite1CaptureAndCropTests(_ t: TestHarness, testPasteboard: NSPasteboard
         }
         t.runAsync {
             await runAsyncScrollingCaptureTests(t, frame0: frame0, frame1: frame1, frame2: frame2)
+            await runVerticalResizeScrollingCaptureTests(t)
         }
     } else {
         t.check(false, "Created synthetic scrolled document frames for ScrollingImageStitcher test")
     }
 
+}
+
+@MainActor
+private func runVerticalResizeScrollingCaptureTests(_ t: TestHarness) async {
+    let makeDocFrame: (Int, Int) -> CGImage? = { offsetPx, heightPx in
+        let widthPx = 200
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: widthPx,
+            height: heightPx,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(CGColor(red: 0.96, green: 0.96, blue: 0.98, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: widthPx, height: heightPx))
+        for docY in offsetPx..<(offsetPx + heightPx) {
+            let localTopY = docY - offsetPx
+            let cgY = heightPx - 1 - localTopY
+            let band = docY / 8
+            let r = CGFloat((band * 53 + 29) % 210 + 25) / 255.0
+            let g = CGFloat((band * 97 + 61) % 210 + 25) / 255.0
+            let b = CGFloat((band * 139 + 19) % 210 + 25) / 255.0
+            ctx.setFillColor(CGColor(red: r, green: g, blue: b, alpha: 1))
+            let barX = CGFloat(24 + ((band * 17) % 60))
+            let barW = CGFloat(70 + ((band * 31) % 40))
+            ctx.fill(CGRect(x: barX, y: CGFloat(cgY), width: barW, height: 1))
+        }
+        return ctx.makeImage()
+    }
+
+    // 1. Bottom edge expansion at end of scroll + continued downward scrolling
+    if let f0 = makeDocFrame(0, 160),
+       let f1 = makeDocFrame(48, 160),
+       let f2 = makeDocFrame(96, 160),
+       let expandedBottom = makeDocFrame(96, 220),
+       let expected316 = makeDocFrame(0, 316),
+       let afterResizeScroll = makeDocFrame(146, 220),
+       let expected366 = makeDocFrame(0, 366) {
+        var stitcher = ScrollingImageStitcher(initialFrame: f0, scaleFactor: 2.0)
+        _ = stitcher.appendFrame(f1, directionHint: .downward)
+        _ = stitcher.appendFrame(f2, directionHint: .downward)
+        let extRes = stitcher.extendVertically(
+            edge: .bottom,
+            expandedFrame: expandedBottom,
+            previousFramePixelHeight: 160
+        )
+        let actual316Rows = ScrollingImageStitcher.extractRowSignatures(from: stitcher.accumulatedCGImage)
+        let expected316Rows = ScrollingImageStitcher.extractRowSignatures(from: expected316)
+        let exact316 = actual316Rows.count == expected316Rows.count && zip(actual316Rows, expected316Rows).allSatisfy { $0.hasIdenticalBytes(to: $1) }
+        t.check(
+            extRes == .appended(addedPixels: 60, totalPixelHeight: 316) && exact316,
+            "ScrollingImageStitcher.extendVertically(.bottom) appends newly exposed bottom pixels seamlessly (256 -> 316px)"
+        )
+
+        let postRes = stitcher.appendFrame(afterResizeScroll, directionHint: .downward)
+        let actual366Rows = ScrollingImageStitcher.extractRowSignatures(from: stitcher.accumulatedCGImage)
+        let expected366Rows = ScrollingImageStitcher.extractRowSignatures(from: expected366)
+        let exact366 = actual366Rows.count == expected366Rows.count && zip(actual366Rows, expected366Rows).allSatisfy { $0.hasIdenticalBytes(to: $1) }
+        t.check(
+            postRes == .appended(addedPixels: 50, totalPixelHeight: 366) && exact366,
+            "ScrollingImageStitcher continues normal downward stitching after vertical bottom expansion (316 -> 366px)"
+        )
+    } else {
+        t.check(false, "Constructed synthetic frames for bottom vertical resize test")
+    }
+
+    // 2. Top edge expansion at top of scroll + top-edge shrink back
+    if let topInitial = makeDocFrame(80, 160),
+       let expandedTop = makeDocFrame(40, 200),
+       let expectedTop200 = makeDocFrame(40, 200),
+       let shrunkTop = makeDocFrame(60, 180),
+       let expectedTop180 = makeDocFrame(60, 180) {
+        var topStitcher = ScrollingImageStitcher(initialFrame: topInitial, scaleFactor: 2.0)
+        let topRes = topStitcher.extendVertically(
+            edge: .top,
+            expandedFrame: expandedTop,
+            previousFramePixelHeight: 160
+        )
+        let actualRows = ScrollingImageStitcher.extractRowSignatures(from: topStitcher.accumulatedCGImage)
+        let expectedRows = ScrollingImageStitcher.extractRowSignatures(from: expectedTop200)
+        let exactMatch = actualRows.count == expectedRows.count && zip(actualRows, expectedRows).allSatisfy { $0.hasIdenticalBytes(to: $1) }
+        t.check(
+            topRes == .appended(addedPixels: 40, totalPixelHeight: 200) && exactMatch,
+            "ScrollingImageStitcher.extendVertically(.top) prepends newly exposed top pixels seamlessly (160 -> 200px)"
+        )
+
+        let shrunkTopOk = topStitcher.shrinkVertically(
+            edge: .top,
+            shrunkFrame: shrunkTop,
+            previousFramePixelHeight: 200
+        )
+        let shrunkRows = ScrollingImageStitcher.extractRowSignatures(from: topStitcher.accumulatedCGImage)
+        let expectedShrunkRows = ScrollingImageStitcher.extractRowSignatures(from: expectedTop180)
+        let exactShrunk = shrunkRows.count == expectedShrunkRows.count && zip(shrunkRows, expectedShrunkRows).allSatisfy { $0.hasIdenticalBytes(to: $1) }
+        t.check(
+            shrunkTopOk && exactShrunk,
+            "ScrollingImageStitcher.shrinkVertically(.top) crops top edge cleanly even after frameCount > 1 (200 -> 180px)"
+        )
+    } else {
+        t.check(false, "Constructed synthetic frames for top vertical resize test")
+    }
+
+    // 2b. Bottom shrink while viewport is scrolled back to top does NOT delete already-captured bottom content
+    if let f0 = makeDocFrame(0, 160),
+       let f1 = makeDocFrame(48, 160),
+       let topViewportShrunk = makeDocFrame(0, 120) {
+        var guardStitcher = ScrollingImageStitcher(initialFrame: f0, scaleFactor: 2.0)
+        _ = guardStitcher.appendFrame(f1, directionHint: .downward) // 208px
+        let croppedWhileAtTop = guardStitcher.shrinkVertically(
+            edge: .bottom,
+            shrunkFrame: topViewportShrunk,
+            previousFramePixelHeight: 160
+        )
+        t.check(
+            !croppedWhileAtTop && guardStitcher.accumulatedCGImage.height == 208,
+            "ScrollingImageStitcher.shrinkVertically(.bottom) preserves captured bottom tail when live viewport is not flush with bottom"
+        )
+    } else {
+        t.check(false, "Constructed synthetic frames for non-flush shrink guard test")
+    }
+
+    // 3. Mid-scroll partial overlap deduplication when expanding bottom edge
+    if let f0 = makeDocFrame(0, 160),
+       let f1 = makeDocFrame(48, 160),
+       let f2 = makeDocFrame(96, 160),
+       let midExpanded = makeDocFrame(76, 220),
+       let expected296 = makeDocFrame(0, 296) {
+        var midStitcher = ScrollingImageStitcher(initialFrame: f0, scaleFactor: 2.0)
+        _ = midStitcher.appendFrame(f1, directionHint: .downward)
+        _ = midStitcher.appendFrame(f2, directionHint: .downward)
+        // Strip currently covers 0..<256; midExpanded covers 76..<296 -> only 256..<296 (40px) is new.
+        let midRes = midStitcher.extendVertically(
+            edge: .bottom,
+            expandedFrame: midExpanded,
+            previousFramePixelHeight: 160
+        )
+        let actualRows = ScrollingImageStitcher.extractRowSignatures(from: midStitcher.accumulatedCGImage)
+        let expectedRows = ScrollingImageStitcher.extractRowSignatures(from: expected296)
+        let exactMatch = actualRows.count == expectedRows.count && zip(actualRows, expectedRows).allSatisfy { $0.hasIdenticalBytes(to: $1) }
+        t.check(
+            midRes == .appended(addedPixels: 40, totalPixelHeight: 296) && exactMatch,
+            "ScrollingImageStitcher.extendVertically(.bottom) deduplicates already-captured rows when expanded slightly above bottom (256 -> 296px)"
+        )
+    } else {
+        t.check(false, "Constructed synthetic frames for mid-scroll vertical resize test")
+    }
+
+    // 4. Geometry clamping + ScrollingCaptureSessionController handle panels & async resize flow
+    let screenBounds = NSRect(x: 0, y: 0, width: 1000, height: 800)
+    let startRect = NSRect(x: 100, y: 200, width: 100, height: 80)
+    let clampedBottom = ScrollingCaptureSessionController.resizedRect(
+        from: startRect,
+        edge: .bottom,
+        deltaY: -500,
+        within: screenBounds
+    )
+    let clampedTop = ScrollingCaptureSessionController.resizedRect(
+        from: startRect,
+        edge: .top,
+        deltaY: 900,
+        within: screenBounds
+    )
+    let clampedShrink = ScrollingCaptureSessionController.resizedRect(
+        from: startRect,
+        edge: .bottom,
+        deltaY: 500,
+        within: screenBounds
+    )
+    t.check(
+        clampedBottom == NSRect(x: 100, y: 0, width: 100, height: 280) &&
+        clampedTop == NSRect(x: 100, y: 200, width: 100, height: 600) &&
+        clampedShrink == NSRect(x: 100, y: 220, width: 100, height: 60),
+        "ScrollingCaptureSessionController.resizedRect clamps to screen bounds, enforces minHeight, and locks horizontal width"
+    )
+
+    if let f0 = makeDocFrame(0, 160),
+       let f1 = makeDocFrame(48, 160),
+       let expandedBottom = makeDocFrame(48, 220) {
+        let initialSelection = CaptureSelectionResult(
+            fullScreenCGImage: f0,
+            fullScreenFrame: screenBounds,
+            scaleFactor: 2.0,
+            selectedScreenRect: startRect,
+            croppedImage: NSImage(cgImage: f0, size: NSSize(width: 100, height: 80)),
+            isScrollingCapture: true
+        )
+        var capturedRects: [NSRect] = []
+        let asyncSession = ScrollingCaptureSessionController(
+            initialSelection: initialSelection,
+            initialCropCGImage: f0,
+            asyncCaptureRegionProvider: { rect in
+                capturedRects.append(rect)
+                let heightPx = Int((rect.height * 2.0).rounded())
+                if heightPx == 220 {
+                    return expandedBottom
+                }
+                if heightPx == 200 {
+                    return makeDocFrame(48, 200)
+                }
+                return f1
+            }
+        )
+        var finalResult: CaptureSelectionResult?
+        asyncSession.start { res in
+            finalResult = res
+        }
+        let handlesReady = asyncSession.bottomHandlePanel != nil &&
+            asyncSession.topHandlePanel != nil &&
+            asyncSession.bottomHandlePanel?.sharingType == NSWindow.SharingType.none &&
+            asyncSession.topHandlePanel?.sharingType == NSWindow.SharingType.none
+        t.check(
+            handlesReady,
+            "ScrollingCaptureSessionController installs non-capturable top/bottom drag handle panels"
+        )
+
+        let sampleTask = asyncSession.sampleNextFrameIfChanged()
+        await sampleTask?.value
+        let handlesAfterDownScroll = (asyncSession.topHandlePanel?.isVisible == false) &&
+            (asyncSession.bottomHandlePanel?.isVisible == true)
+        t.check(
+            handlesAfterDownScroll,
+            "Scrolling downward hides the inactive top handle while keeping the active bottom handle visible"
+        )
+        asyncSession.beginVerticalResize(edge: .bottom)
+        asyncSession.updateVerticalResize(edge: .bottom, deltaY: -30)
+        let resizeTask = asyncSession.finishVerticalResize(edge: .bottom, deltaY: -30)
+        await resizeTask?.value
+        let heightAfterExpand = asyncSession.pointHeight
+
+        // Shrink bottom edge back up by 10pt and verify stitched image & HUD height update cleanly
+        asyncSession.beginVerticalResize(edge: .bottom)
+        asyncSession.updateVerticalResize(edge: .bottom, deltaY: 10)
+        let shrinkTask = asyncSession.finishVerticalResize(edge: .bottom, deltaY: 10)
+        await shrinkTask?.value
+        let heightAfterShrink = asyncSession.pointHeight
+
+        let finishTask = asyncSession.finishCapture()
+        await finishTask?.value
+
+        t.check(
+            heightAfterExpand == 134 &&
+            heightAfterShrink == 124 &&
+            capturedRects.contains(NSRect(x: 100, y: 170, width: 100, height: 110)) &&
+            capturedRects.contains(NSRect(x: 100, y: 180, width: 100, height: 100)) &&
+            asyncSession.selectedScreenRect == NSRect(x: 100, y: 180, width: 100, height: 100) &&
+            finalResult?.croppedImage.size == NSSize(width: 100, height: 124) &&
+            asyncSession.bottomHandlePanel == nil &&
+            asyncSession.topHandlePanel == nil,
+            "Async ScrollingCaptureSessionController expands bottom edge (104 -> 134pt), shrinks cleanly (134 -> 124pt), captures expected rects, and tears down handle panels on finish",
+            detail: "afterExpand=\(heightAfterExpand), afterShrink=\(heightAfterShrink), rect=\(asyncSession.selectedScreenRect), size=\(String(describing: finalResult?.croppedImage.size))"
+        )
+
+        // 5. Failed async expansion rolls back selectedScreenRect instead of leaving mismatched bounds
+        let rollbackSession = ScrollingCaptureSessionController(
+            initialSelection: initialSelection,
+            initialCropCGImage: f0,
+            asyncCaptureRegionProvider: { _ in nil }
+        )
+        rollbackSession.start { _ in }
+        rollbackSession.beginVerticalResize(edge: .bottom)
+        let failedResizeTask = rollbackSession.finishVerticalResize(edge: .bottom, deltaY: -30)
+        await failedResizeTask?.value
+        let rolledBackRect = rollbackSession.selectedScreenRect
+        rollbackSession.cancelCapture()
+        t.check(
+            rolledBackRect == startRect,
+            "Failed async vertical expansion rolls back selectedScreenRect to pre-expansion bounds",
+            detail: "rolledBackRect=\(rolledBackRect)"
+        )
+
+        // 6. Fractional Retina startRect preserves exact subpixel phase on vertical resize
+        let fractionalStart = NSRect(x: 100.25, y: 200.37, width: 100, height: 80.5)
+        let fractionalExpanded = ScrollingCaptureSessionController.resizedRect(
+            from: fractionalStart,
+            edge: .top,
+            deltaY: 40.2,
+            within: screenBounds
+        )
+        t.check(
+            abs(fractionalExpanded.minY - 200.37) < 0.001 &&
+            abs(fractionalExpanded.height - 120.5) < 0.001,
+            "resizedRect rounds deltaY instead of snapping edges, preserving fractional subpixel phase"
+        )
+
+        // 7. Localized hover-highlight change (e.g. moving mouse off hovered row onto handle) still expands cleanly
+        if let base = makeDocFrame(0, 160),
+           let rawExpanded = makeDocFrame(0, 220) {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil,
+                width: rawExpanded.width,
+                height: rawExpanded.height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.draw(rawExpanded, in: CGRect(x: 0, y: 0, width: rawExpanded.width, height: rawExpanded.height))
+                // Paint a 16px hover highlight band (~10% of 160px interior) inside the old viewport
+                ctx.setFillColor(CGColor(red: 0.15, green: 0.45, blue: 0.95, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 120, width: rawExpanded.width, height: 16))
+                if let hoveredExpanded = ctx.makeImage() {
+                    var hoverStitcher = ScrollingImageStitcher(initialFrame: base, scaleFactor: 2.0)
+                    let hoverRes = hoverStitcher.extendVertically(
+                        edge: .bottom,
+                        expandedFrame: hoveredExpanded,
+                        previousFramePixelHeight: 160
+                    )
+                    t.check(
+                        hoverRes == .appended(addedPixels: 60, totalPixelHeight: 220),
+                        "extendVertically(.bottom) tolerates localized hover-highlight changes when moving cursor to edge handle"
+                    )
+                }
+            }
+        }
+    } else {
+        t.check(false, "Constructed synthetic frames for async session vertical resize test")
+    }
 }
