@@ -1091,4 +1091,11 @@ enum L10n {
         case .zhHans: return "取消 (Esc)"
         }
     }
+
+    static var scrollingCaptureResizeHint: String {
+        switch AppLanguage.current {
+        case .en: return "Drag top/bottom handle to expand capture area"
+        case .zhHans: return "可拖动上下边缘手柄扩展截取范围"
+        }
+    }
 }

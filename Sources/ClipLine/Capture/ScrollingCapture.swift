@@ -19,6 +19,11 @@ enum ScrollingDirectionHint: Equatable, Sendable {
     case upward
 }
 
+enum ScrollingVerticalEdge: Equatable, Sendable {
+    case bottom
+    case top
+}
+
 struct ScrollingImageStitcher {
     let scaleFactor: CGFloat
     let maxTotalPixelHeight: Int
@@ -507,6 +512,444 @@ struct ScrollingImageStitcher {
             )
             return .appended(addedPixels: availableNewHeight, totalPixelHeight: newTotalH)
         }
+    }
+
+    /// Crops `accumulatedCGImage` when the user shrinks a vertical edge inward, ONLY if the
+    /// live post-shrink viewport is confirmed to be flush with that edge of the accumulated strip.
+    @discardableResult
+    mutating func shrinkVertically(
+        edge: ScrollingVerticalEdge,
+        shrunkFrame: CGImage,
+        previousFramePixelHeight: Int
+    ) -> Bool {
+        let newH = shrunkFrame.height
+        let oldH = previousFramePixelHeight
+        let removedPixels = oldH - newH
+        let accH = accumulatedCGImage.height
+        guard shrunkFrame.width == accumulatedCGImage.width,
+              newH >= 32,
+              removedPixels > 0,
+              accH >= oldH,
+              accH - removedPixels >= 32 else {
+            return false
+        }
+        guard !Task.isCancelled else { return false }
+
+        if accumulatedRowSignatures.count != accH {
+            accumulatedRowSignatures = Self.extractRowSignatures(from: accumulatedCGImage)
+        }
+        let shrunkRows = Self.extractRowSignatures(from: shrunkFrame)
+        guard !Task.isCancelled,
+              accumulatedRowSignatures.count == accH,
+              shrunkRows.count == newH else {
+            return false
+        }
+
+        let topMargin = max(2, min(newH / 4, Int((Double(newH) * Self.stickyHeaderTrimRatio).rounded())))
+        let bottomMargin = max(2, min(newH / 4, Int((Double(newH) * Self.stickyFooterTrimRatio).rounded())))
+        let interiorLen = max(0, newH - topMargin - bottomMargin)
+        guard interiorLen > 0 else { return false }
+
+        let expectedViewportTopInAcc: Int
+        switch edge {
+        case .bottom:
+            // Prior viewport occupied `(accH - oldH)..<accH`; after shrinking bottom up by `removedPixels`,
+            // the live shrunk frame occupies `(accH - oldH)..<(accH - removedPixels)`.
+            expectedViewportTopInAcc = accH - oldH
+        case .top:
+            // Prior viewport occupied `0..<oldH`; after shrinking top down by `removedPixels`,
+            // the live shrunk frame occupies `removedPixels..<oldH`.
+            expectedViewportTopInAcc = removedPixels
+        }
+
+        let isFlushWithEdge = Self.matchedViewportOffsetNear(
+            expectedTop: expectedViewportTopInAcc,
+            accumulatedRows: accumulatedRowSignatures,
+            viewportRows: shrunkRows,
+            viewportStart: 0,
+            topMargin: topMargin,
+            interiorLen: interiorLen
+        ) != nil
+        guard isFlushWithEdge else { return false }
+
+        let newAccH = accH - removedPixels
+        switch edge {
+        case .bottom:
+            guard let cropped = accumulatedCGImage.cropping(
+                to: CGRect(x: 0, y: 0, width: accumulatedCGImage.width, height: newAccH)
+            ) else { return false }
+            accumulatedCGImage = cropped
+            accumulatedRowSignatures.removeLast(removedPixels)
+        case .top:
+            guard let cropped = accumulatedCGImage.cropping(
+                to: CGRect(x: 0, y: removedPixels, width: accumulatedCGImage.width, height: newAccH)
+            ) else { return false }
+            accumulatedCGImage = cropped
+            accumulatedRowSignatures.removeFirst(removedPixels)
+            stickyTopHeaderRowCount = nil
+        }
+
+        lastEvaluatedDirectionalPair = nil
+        _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: shrunkRows)
+        return true
+    }
+
+    /// Seamlessly extends `accumulatedCGImage` downward (when expanding the bottom edge) or upward
+    /// (when expanding the top edge) using an expanded live capture frame of identical pixel width.
+    mutating func extendVertically(
+        edge: ScrollingVerticalEdge,
+        expandedFrame: CGImage,
+        previousFramePixelHeight: Int
+    ) -> ScrollingStitchResult {
+        guard expandedFrame.width == accumulatedCGImage.width,
+              previousFramePixelHeight >= 32,
+              expandedFrame.height > previousFramePixelHeight,
+              accumulatedCGImage.height >= 32 else {
+            return .skippedNoOverlap
+        }
+        guard !Task.isCancelled else { return .skippedNoOverlap }
+        if accumulatedCGImage.height >= maxTotalPixelHeight {
+            return .reachedMaxHeight
+        }
+
+        let newH = expandedFrame.height
+        let oldH = previousFramePixelHeight
+        let addedPixels = newH - oldH
+
+        // 1. Flush any un-stitched scroll movement inside the previous viewport before expanding.
+        let oldViewportCropRect: CGRect
+        switch edge {
+        case .bottom:
+            oldViewportCropRect = CGRect(x: 0, y: 0, width: expandedFrame.width, height: oldH)
+        case .top:
+            oldViewportCropRect = CGRect(x: 0, y: addedPixels, width: expandedFrame.width, height: oldH)
+        }
+        var preAppendedPixels = 0
+        if let oldViewportCG = expandedFrame.cropping(to: oldViewportCropRect) {
+            let preRes = appendFrame(oldViewportCG, directionHint: .unknown)
+            switch preRes {
+            case .appended(let added, _):
+                preAppendedPixels = added
+            case .reachedMaxHeight:
+                return .reachedMaxHeight
+            case .unchanged, .skippedNoOverlap, .replayBudgetExhausted:
+                break
+            }
+        }
+        guard !Task.isCancelled else { return .skippedNoOverlap }
+
+        let accH = accumulatedCGImage.height
+        if accumulatedRowSignatures.count != accH {
+            accumulatedRowSignatures = Self.extractRowSignatures(from: accumulatedCGImage)
+        }
+        let expandedRows = Self.extractRowSignatures(from: expandedFrame)
+        guard !Task.isCancelled,
+              accumulatedRowSignatures.count == accH,
+              expandedRows.count == newH else {
+            return .skippedNoOverlap
+        }
+
+        let topMargin = max(2, min(oldH / 4, Int((Double(oldH) * Self.stickyHeaderTrimRatio).rounded())))
+        let bottomMargin = max(2, min(oldH / 4, Int((Double(oldH) * Self.stickyFooterTrimRatio).rounded())))
+        let interiorLen = max(0, oldH - topMargin - bottomMargin)
+
+        // 2. Locate where the previous viewport (`oldH` rows) aligns within `accumulatedCGImage`.
+        let oldViewportStartInExpanded = (edge == .bottom) ? 0 : addedPixels
+        var matchedViewportTopInAcc: Int? = nil
+
+        if interiorLen > 0, accH >= oldH {
+            let fastCandidateTop = (edge == .bottom) ? (accH - oldH) : 0
+            matchedViewportTopInAcc = Self.matchedViewportOffsetNear(
+                expectedTop: fastCandidateTop,
+                accumulatedRows: accumulatedRowSignatures,
+                viewportRows: expandedRows,
+                viewportStart: oldViewportStartInExpanded,
+                topMargin: topMargin,
+                interiorLen: interiorLen
+            )
+        }
+
+        if matchedViewportTopInAcc == nil {
+            let oldViewportRows = Array(expandedRows[oldViewportStartInExpanded..<(oldViewportStartInExpanded + oldH)])
+            matchedViewportTopInAcc = Self.findViewportOffsetInAccumulated(
+                accumulatedRows: accumulatedRowSignatures,
+                viewportRows: oldViewportRows,
+                topMargin: topMargin,
+                bottomMargin: bottomMargin,
+                threshold: 6.0
+            )
+        }
+
+        guard let viewportTopInAcc = matchedViewportTopInAcc else {
+            return preAppendedPixels > 0
+                ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                : .skippedNoOverlap
+        }
+
+        switch edge {
+        case .bottom:
+            let neededNewPixels = (viewportTopInAcc + newH) - accH
+            guard neededNewPixels > 0 else {
+                lastEvaluatedDirectionalPair = nil
+                _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: expandedRows)
+                return preAppendedPixels > 0
+                    ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                    : .unchanged
+            }
+            let availableNewHeight = min(neededNewPixels, maxTotalPixelHeight - accH)
+            guard availableNewHeight > 0 else {
+                return preAppendedPixels > 0
+                    ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                    : .reachedMaxHeight
+            }
+
+            let spliceCutInAcc = accH - bottomMargin
+            let sliceStartInExpanded = (accH - viewportTopInAcc) - bottomMargin
+            let sliceHeightInExpanded = bottomMargin + availableNewHeight
+            let newTotalH = spliceCutInAcc + sliceHeightInExpanded
+            guard spliceCutInAcc >= 0,
+                  sliceStartInExpanded >= 0,
+                  sliceStartInExpanded + sliceHeightInExpanded <= newH,
+                  let topKeepCG = accumulatedCGImage.cropping(
+                    to: CGRect(x: 0, y: 0, width: accumulatedCGImage.width, height: spliceCutInAcc)
+                  ),
+                  let bottomNewCG = expandedFrame.cropping(
+                    to: CGRect(x: 0, y: sliceStartInExpanded, width: expandedFrame.width, height: sliceHeightInExpanded)
+                  ),
+                  let combined = Self.verticallyCombine(top: topKeepCG, bottom: bottomNewCG, totalHeight: newTotalH) else {
+                return preAppendedPixels > 0
+                    ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                    : .skippedNoOverlap
+            }
+
+            accumulatedCGImage = combined
+            accumulatedRowSignatures.removeLast(bottomMargin)
+            accumulatedRowSignatures.append(
+                contentsOf: expandedRows[sliceStartInExpanded..<(sliceStartInExpanded + sliceHeightInExpanded)]
+            )
+            frameCount += 1
+            lastEvaluatedDirectionalPair = nil
+            _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: expandedRows)
+            return .appended(addedPixels: preAppendedPixels + availableNewHeight, totalPixelHeight: newTotalH)
+
+        case .top:
+            let neededNewPixels = addedPixels - viewportTopInAcc
+            guard neededNewPixels > 0 else {
+                lastEvaluatedDirectionalPair = nil
+                _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: expandedRows)
+                return preAppendedPixels > 0
+                    ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                    : .unchanged
+            }
+            let availableNewHeight = min(neededNewPixels, maxTotalPixelHeight - accH)
+            guard availableNewHeight > 0 else {
+                return preAppendedPixels > 0
+                    ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                    : .reachedMaxHeight
+            }
+
+            let keepStartInAcc = topMargin
+            let keepHeightInAcc = accH - topMargin
+            let sliceStartInExpanded = neededNewPixels - availableNewHeight
+            let sliceHeightInExpanded = availableNewHeight + topMargin
+            let newTotalH = sliceHeightInExpanded + keepHeightInAcc
+            guard keepHeightInAcc > 0,
+                  sliceStartInExpanded >= 0,
+                  sliceStartInExpanded + sliceHeightInExpanded <= newH,
+                  let topNewCG = expandedFrame.cropping(
+                    to: CGRect(x: 0, y: sliceStartInExpanded, width: expandedFrame.width, height: sliceHeightInExpanded)
+                  ),
+                  let bottomKeepCG = accumulatedCGImage.cropping(
+                    to: CGRect(x: 0, y: keepStartInAcc, width: accumulatedCGImage.width, height: keepHeightInAcc)
+                  ),
+                  let combined = Self.verticallyCombine(top: topNewCG, bottom: bottomKeepCG, totalHeight: newTotalH) else {
+                return preAppendedPixels > 0
+                    ? .appended(addedPixels: preAppendedPixels, totalPixelHeight: accH)
+                    : .skippedNoOverlap
+            }
+
+            accumulatedCGImage = combined
+            accumulatedRowSignatures.removeFirst(topMargin)
+            accumulatedRowSignatures.insert(
+                contentsOf: expandedRows[sliceStartInExpanded..<(sliceStartInExpanded + sliceHeightInExpanded)],
+                at: 0
+            )
+            stickyTopHeaderRowCount = nil
+            frameCount += 1
+            lastEvaluatedDirectionalPair = nil
+            _ = cacheTerminalResult(.unchanged, directionHint: .unknown, allowTailOverride: true, for: expandedRows)
+            return .appended(addedPixels: preAppendedPixels + availableNewHeight, totalPixelHeight: newTotalH)
+        }
+    }
+
+    /// Checks `expectedTop` and tiny ±1..2px ScreenCaptureKit subpixel rounding offsets,
+    /// tolerating localized hover/focus UI changes via `isMostlyUnchangedAtZeroShift`.
+    private static func matchedViewportOffsetNear(
+        expectedTop: Int,
+        accumulatedRows: [RowSignature],
+        viewportRows: [RowSignature],
+        viewportStart: Int,
+        topMargin: Int,
+        interiorLen: Int
+    ) -> Int? {
+        guard interiorLen > 0 else { return nil }
+        var bestTop: Int? = nil
+        var bestMAD: Double = .greatestFiniteMagnitude
+        for delta in [0, -1, 1, -2, 2] {
+            let candTop = expectedTop + delta
+            let accStart = candTop + topMargin
+            let nextStart = viewportStart + topMargin
+            guard accStart >= 0,
+                  accStart + interiorLen <= accumulatedRows.count,
+                  nextStart >= 0,
+                  nextStart + interiorLen <= viewportRows.count else {
+                continue
+            }
+            let mad = exactMeanAbsoluteDifference(
+                accumulatedRows: accumulatedRows,
+                accStart: accStart,
+                nextRows: viewportRows,
+                nextStart: nextStart,
+                length: interiorLen,
+                earlyAbortThreshold: 6.0
+            )
+            if mad < 1.8 || (mad <= 6.0 && overlapHasConsistentRows(
+                accumulatedRows: accumulatedRows,
+                accStart: accStart,
+                nextRows: viewportRows,
+                nextStart: nextStart,
+                length: interiorLen,
+                meanMAD: mad
+            )) {
+                if mad < bestMAD {
+                    bestMAD = mad
+                    bestTop = candTop
+                }
+                if delta == 0 && mad < 1.8 {
+                    return candTop
+                }
+            }
+        }
+        if let bestTop {
+            return bestTop
+        }
+        // Fallback: allow localized UI changes (hover highlight removed when moving cursor to handle, focus ring, etc.)
+        for delta in [0, -1, 1] {
+            let candTop = expectedTop + delta
+            let accStart = candTop + topMargin
+            let nextStart = viewportStart + topMargin
+            guard accStart >= 0,
+                  accStart + interiorLen <= accumulatedRows.count,
+                  nextStart >= 0,
+                  nextStart + interiorLen <= viewportRows.count else {
+                continue
+            }
+            if isMostlyUnchangedAtZeroShift(
+                accumulatedRows: accumulatedRows,
+                accStart: accStart,
+                nextRows: viewportRows,
+                nextStart: nextStart,
+                length: interiorLen
+            ) {
+                return candTop
+            }
+        }
+        return nil
+    }
+
+    /// Finds the best top-row offset `viewportTopInAcc` where `viewportRows` aligns inside `accumulatedRows`.
+    private static func findViewportOffsetInAccumulated(
+        accumulatedRows: [RowSignature],
+        viewportRows: [RowSignature],
+        topMargin: Int,
+        bottomMargin: Int,
+        threshold: Double
+    ) -> Int? {
+        let interiorLen = viewportRows.count - topMargin - bottomMargin
+        guard interiorLen >= 12, accumulatedRows.count >= interiorLen + topMargin + bottomMargin else {
+            return nil
+        }
+        let maxOffset = accumulatedRows.count - bottomMargin - interiorLen
+        guard maxOffset >= topMargin else { return nil }
+
+        let samplesPerRow = sampleColumns * 3
+        let maxAllowedTotal = Int((threshold * Double(interiorLen * samplesPerRow)).rounded(.up))
+
+        var accPrefixSum = [Int](repeating: 0, count: accumulatedRows.count + 1)
+        for i in 0..<accumulatedRows.count {
+            if (i & 0x3FF) == 0 && Task.isCancelled { return nil }
+            accPrefixSum[i + 1] = accPrefixSum[i] + accumulatedRows[i].channelSum
+        }
+        var nextInteriorSum = 0
+        for dy in 0..<interiorLen {
+            if (dy & 0x3FF) == 0 && Task.isCancelled { return nil }
+            nextInteriorSum += viewportRows[topMargin + dy].channelSum
+        }
+
+        let probeCount = min(interiorLen, 12)
+        var probeOffsets: [Int] = []
+        probeOffsets.reserveCapacity(probeCount)
+        for i in 0..<probeCount {
+            let dy = (i * (interiorLen - 1)) / max(1, probeCount - 1)
+            if probeOffsets.last != dy {
+                probeOffsets.append(dy)
+            }
+        }
+        let d0 = probeOffsets[0]
+        let dMid = probeOffsets[probeOffsets.count / 2]
+        let dLast = probeOffsets[probeOffsets.count - 1]
+        let t0 = viewportRows[topMargin + d0]
+        let tMid = viewportRows[topMargin + dMid]
+        let tLast = viewportRows[topMargin + dLast]
+
+        var candidates: [(offset: Int, probeDiff: Int)] = []
+        for offset in topMargin...maxOffset {
+            if (offset & 0x3FF) == 0 && Task.isCancelled { return nil }
+            let accWindowSum = accPrefixSum[offset + interiorLen] - accPrefixSum[offset]
+            if abs(accWindowSum - nextInteriorSum) > maxAllowedTotal { continue }
+
+            var probeDiff = rowL1Diff(accumulatedRows[offset + d0], t0)
+                + rowL1Diff(accumulatedRows[offset + dMid], tMid)
+                + rowL1Diff(accumulatedRows[offset + dLast], tLast)
+            if probeDiff > maxAllowedTotal { continue }
+
+            var exceeded = false
+            for dy in probeOffsets where dy != d0 && dy != dMid && dy != dLast {
+                probeDiff += rowL1Diff(accumulatedRows[offset + dy], viewportRows[topMargin + dy])
+                if probeDiff > maxAllowedTotal {
+                    exceeded = true
+                    break
+                }
+            }
+            if !exceeded {
+                candidates.append((offset: offset, probeDiff: probeDiff))
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+        candidates.sort { $0.probeDiff < $1.probeDiff }
+
+        for cand in candidates.prefix(64) {
+            if Task.isCancelled { return nil }
+            let mad = exactMeanAbsoluteDifference(
+                accumulatedRows: accumulatedRows,
+                accStart: cand.offset,
+                nextRows: viewportRows,
+                nextStart: topMargin,
+                length: interiorLen,
+                earlyAbortThreshold: threshold
+            )
+            if mad <= threshold && (mad < 1.8 || overlapHasConsistentRows(
+                accumulatedRows: accumulatedRows,
+                accStart: cand.offset,
+                nextRows: viewportRows,
+                nextStart: topMargin,
+                length: interiorLen,
+                meanMAD: mad
+            )) {
+                return cand.offset - topMargin
+            }
+        }
+        return nil
     }
 
     private mutating func cacheTerminalResult(
@@ -1342,7 +1785,12 @@ final class ScrollingCaptureSessionController: ObservableObject {
         let directionChangeGeneration: UInt64
     }
 
-    let selectedScreenRect: NSRect
+    private enum PendingVerticalResize {
+        case expand(rect: NSRect, previousRect: NSRect, edge: ScrollingVerticalEdge)
+        case shrink(rect: NSRect, edge: ScrollingVerticalEdge)
+    }
+
+    private(set) var selectedScreenRect: NSRect
     let fullScreenFrame: NSRect
     let scaleFactor: CGFloat
     private let initialFullScreenCGImage: CGImage
@@ -1359,7 +1807,13 @@ final class ScrollingCaptureSessionController: ObservableObject {
     @Published private(set) var canMonitorGlobalKeys: Bool = AXIsProcessTrusted()
 
     private(set) var borderPanel: NSPanel?
+    private(set) var bottomHandlePanel: NSPanel?
+    private(set) var topHandlePanel: NSPanel?
     private(set) var hudPanel: NSPanel?
+    private var isResizingSelection = false
+    private var resizeStartRect: NSRect?
+    private var pendingVerticalResizes: [PendingVerticalResize] = []
+    private var lastCapturedViewportPixelHeight: Int
     private var globalScrollMonitor: Any?
     private var localScrollMonitor: Any?
     private var globalKeyMonitor: Any?
@@ -1405,6 +1859,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
         self.stitcher = stitcher
         self.captureRegionProvider = captureRegionProvider
         self.asyncCaptureRegionProvider = nil
+        self.lastCapturedViewportPixelHeight = initialCropCGImage.height
         self.previewImage = stitcher.currentNSImage
         self.pointHeight = Int(stitcher.currentPointSize.height.rounded())
     }
@@ -1424,6 +1879,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
         self.stitcher = stitcher
         self.captureRegionProvider = nil
         self.asyncCaptureRegionProvider = asyncCaptureRegionProvider
+        self.lastCapturedViewportPixelHeight = initialCropCGImage.height
         self.previewImage = stitcher.currentNSImage
         self.pointHeight = Int(stitcher.currentPointSize.height.rounded())
     }
@@ -1435,8 +1891,187 @@ final class ScrollingCaptureSessionController: ObservableObject {
     func start(onComplete: @escaping (CaptureSelectionResult?) -> Void) {
         self.onComplete = onComplete
         setupBorderPanel()
+        setupEdgeHandlePanels()
         setupHUDPanel()
         installEventMonitors()
+    }
+
+    static func resizedRect(
+        from startRect: NSRect,
+        edge: ScrollingVerticalEdge,
+        deltaY: CGFloat,
+        within bounds: NSRect,
+        minHeight: CGFloat = 60
+    ) -> NSRect {
+        let clampedMinHeight = max(32, min(minHeight, startRect.height))
+        let roundedDeltaY = deltaY.rounded()
+        var newMinY = startRect.minY
+        var newMaxY = startRect.maxY
+        switch edge {
+        case .bottom:
+            let proposedMinY = startRect.minY + roundedDeltaY
+            newMinY = max(bounds.minY, min(proposedMinY, startRect.maxY - clampedMinHeight))
+        case .top:
+            let proposedMaxY = startRect.maxY + roundedDeltaY
+            newMaxY = min(bounds.maxY, max(proposedMaxY, startRect.minY + clampedMinHeight))
+        }
+        return NSRect(
+            x: startRect.minX,
+            y: newMinY,
+            width: startRect.width,
+            height: max(clampedMinHeight, newMaxY - newMinY)
+        )
+    }
+
+    func beginVerticalResize(edge: ScrollingVerticalEdge) {
+        guard !isFinished, !isCompleting else { return }
+        isResizingSelection = true
+        resizeStartRect = selectedScreenRect
+        pendingScrollCaptureToken &+= 1
+        pendingScrollCaptureWorkItem?.cancel()
+        pendingScrollCaptureWorkItem = nil
+    }
+
+    func updateVerticalResize(edge: ScrollingVerticalEdge, deltaY: CGFloat) {
+        guard isResizingSelection, let startRect = resizeStartRect, !isFinished, !isCompleting else { return }
+        let previewRect = Self.resizedRect(
+            from: startRect,
+            edge: edge,
+            deltaY: deltaY,
+            within: fullScreenFrame
+        )
+        updateBorderAndHandlePanels(for: previewRect)
+    }
+
+    @discardableResult
+    func finishVerticalResize(edge: ScrollingVerticalEdge, deltaY: CGFloat) -> Task<Void, Never>? {
+        guard isResizingSelection, let startRect = resizeStartRect else { return nil }
+        isResizingSelection = false
+        resizeStartRect = nil
+        let targetRect = Self.resizedRect(
+            from: startRect,
+            edge: edge,
+            deltaY: deltaY,
+            within: fullScreenFrame
+        )
+        return applyVerticalResize(to: targetRect, edge: edge)
+    }
+
+    @discardableResult
+    func applyVerticalResize(
+        to requestedRect: NSRect,
+        edge: ScrollingVerticalEdge
+    ) -> Task<Void, Never>? {
+        guard !isFinished, !isCompleting else { return captureTask }
+        let deltaY: CGFloat = (edge == .bottom)
+            ? (requestedRect.minY - selectedScreenRect.minY)
+            : (requestedRect.maxY - selectedScreenRect.maxY)
+        let targetRect = Self.resizedRect(
+            from: selectedScreenRect,
+            edge: edge,
+            deltaY: deltaY,
+            within: fullScreenFrame
+        )
+        updateBorderAndHandlePanels(for: targetRect)
+        guard targetRect != selectedScreenRect else { return nil }
+
+        let oldRect = selectedScreenRect
+        let previousPixelHeight = lastCapturedViewportPixelHeight
+        selectedScreenRect = targetRect
+        pendingScrollCaptureToken &+= 1
+        pendingScrollCaptureWorkItem?.cancel()
+        pendingScrollCaptureWorkItem = nil
+
+        if targetRect.height <= oldRect.height {
+            if let captureRegionProvider {
+                if let shrunkCG = captureRegionProvider(targetRect) {
+                    lastCapturedViewportPixelHeight = shrunkCG.height
+                    if stitcher.shrinkVertically(
+                        edge: edge,
+                        shrunkFrame: shrunkCG,
+                        previousFramePixelHeight: previousPixelHeight
+                    ) {
+                        previewImage = stitcher.currentNSImage
+                        pointHeight = Int(stitcher.currentPointSize.height.rounded())
+                    }
+                }
+                resetAccumulatedScrollDelta()
+                lastSampleSkippedOverlap = false
+                firstMissInput = nil
+                statusWarning = nil
+                return nil
+            }
+            if asyncCaptureRegionProvider != nil {
+                pendingVerticalResizes.append(
+                    .shrink(
+                        rect: targetRect,
+                        edge: edge
+                    )
+                )
+                return scheduleSampleDrain()
+            }
+            resetAccumulatedScrollDelta()
+            lastSampleSkippedOverlap = false
+            firstMissInput = nil
+            statusWarning = nil
+            return nil
+        }
+
+        if let captureRegionProvider {
+            processVerticalExpansion(
+                captureRegionProvider(targetRect),
+                targetRect: targetRect,
+                previousRect: oldRect,
+                edge: edge,
+                previousFramePixelHeight: previousPixelHeight
+            )
+            return nil
+        }
+
+        pendingVerticalResizes.append(
+            .expand(
+                rect: targetRect,
+                previousRect: oldRect,
+                edge: edge
+            )
+        )
+        return scheduleSampleDrain()
+    }
+
+    private func rollbackFailedVerticalExpansion(targetRect: NSRect, previousRect: NSRect) {
+        guard pendingVerticalResizes.isEmpty, selectedScreenRect == targetRect else { return }
+        selectedScreenRect = previousRect
+        updateBorderAndHandlePanels(for: previousRect)
+    }
+
+    private func processVerticalExpansion(
+        _ expandedCG: CGImage?,
+        targetRect: NSRect,
+        previousRect: NSRect,
+        edge: ScrollingVerticalEdge,
+        previousFramePixelHeight: Int
+    ) {
+        guard let expandedCG else {
+            rollbackFailedVerticalExpansion(targetRect: targetRect, previousRect: previousRect)
+            lastSampledAt = clock()
+            lastSampleFailed = true
+            statusWarning = L10n.scrollingCaptureCaptureFailedWarning
+            return
+        }
+        lastSampleFailed = false
+        let now = clock()
+        let res = stitcher.extendVertically(
+            edge: edge,
+            expandedFrame: expandedCG,
+            previousFramePixelHeight: previousFramePixelHeight
+        )
+        if res == .skippedNoOverlap {
+            rollbackFailedVerticalExpansion(targetRect: targetRect, previousRect: previousRect)
+        } else {
+            lastCapturedViewportPixelHeight = expandedCG.height
+        }
+        resetAccumulatedScrollDelta()
+        applyStitchResult(res, scrollDeltaSnapshot: nil, now: now)
     }
 
     static func directionHint(scrollingDeltaY: CGFloat) -> ScrollingDirectionHint {
@@ -1733,6 +2368,79 @@ final class ScrollingCaptureSessionController: ObservableObject {
 
     private func drainSamples(using provider: (NSRect) async -> CGImage?) async {
         while !isFinished {
+            if !pendingVerticalResizes.isEmpty {
+                let resizeReq = pendingVerticalResizes.removeFirst()
+                let previousFramePixelHeight = lastCapturedViewportPixelHeight
+                switch resizeReq {
+                case .shrink(let rect, let edge):
+                    let shrunkCG = await provider(rect)
+                    guard !isFinished, !Task.isCancelled else { break }
+                    if let shrunkCG {
+                        let stitcherSnapshot = stitcher
+                        let worker = Task.detached(priority: .userInitiated) {
+                            var copy = stitcherSnapshot
+                            let didCrop = copy.shrinkVertically(
+                                edge: edge,
+                                shrunkFrame: shrunkCG,
+                                previousFramePixelHeight: previousFramePixelHeight
+                            )
+                            return (copy, didCrop)
+                        }
+                        let (updatedStitcher, didCrop) = await withTaskCancellationHandler {
+                            await worker.value
+                        } onCancel: {
+                            worker.cancel()
+                        }
+                        guard !isFinished, !Task.isCancelled else { break }
+                        lastCapturedViewportPixelHeight = shrunkCG.height
+                        if didCrop {
+                            stitcher = updatedStitcher
+                            previewImage = stitcher.currentNSImage
+                            pointHeight = Int(stitcher.currentPointSize.height.rounded())
+                        }
+                        lastSampleFailed = false
+                        resetAccumulatedScrollDelta()
+                        lastSampleSkippedOverlap = false
+                        firstMissInput = nil
+                        statusWarning = nil
+                    } else {
+                        processSample(nil)
+                    }
+                case .expand(let rect, let previousRect, let edge):
+                    let expandedCG = await provider(rect)
+                    guard !isFinished, !Task.isCancelled else { break }
+                    if let expandedCG {
+                        let stitcherSnapshot = stitcher
+                        let worker = Task.detached(priority: .userInitiated) {
+                            var copy = stitcherSnapshot
+                            let r = copy.extendVertically(
+                                edge: edge,
+                                expandedFrame: expandedCG,
+                                previousFramePixelHeight: previousFramePixelHeight
+                            )
+                            return (copy, r, false)
+                        }
+                        matchingTask = worker
+                        let (updatedStitcher, res, _) = await worker.value
+                        matchingTask = nil
+                        guard !isFinished, !Task.isCancelled else { break }
+                        lastSampleFailed = false
+                        if res == .skippedNoOverlap {
+                            rollbackFailedVerticalExpansion(targetRect: rect, previousRect: previousRect)
+                        } else {
+                            stitcher = updatedStitcher
+                            lastCapturedViewportPixelHeight = expandedCG.height
+                        }
+                        resetAccumulatedScrollDelta()
+                        applyStitchResult(res, scrollDeltaSnapshot: nil, now: clock())
+                    } else {
+                        rollbackFailedVerticalExpansion(targetRect: rect, previousRect: previousRect)
+                        processSample(nil)
+                    }
+                }
+                continue
+            }
+
             let isFinalFlush = pendingFinalFlushRequested
             guard isFinalFlush || pendingSampleRequested else { break }
             pendingFinalFlushRequested = false
@@ -1860,6 +2568,9 @@ final class ScrollingCaptureSessionController: ObservableObject {
         isFinished = true
         pendingSampleRequested = false
         pendingFinalFlushRequested = false
+        pendingVerticalResizes.removeAll()
+        isResizingSelection = false
+        resizeStartRect = nil
         matchingTask?.cancel()
         matchingTask = nil
         captureTask?.cancel()
@@ -1891,6 +2602,61 @@ final class ScrollingCaptureSessionController: ObservableObject {
         panel.contentView = NSHostingView(rootView: ScrollingCaptureGuideFrameView())
         panel.orderFrontRegardless()
         borderPanel = panel
+    }
+
+    private func edgeHandleFrame(for rect: NSRect, edge: ScrollingVerticalEdge) -> NSRect {
+        let handleW = min(72, max(36, (rect.width * 0.36).rounded()))
+        let handleH: CGFloat = 18
+        let x = round(rect.midX - handleW / 2)
+        let rawY = (edge == .bottom) ? (rect.minY - handleH / 2) : (rect.maxY - handleH / 2)
+        let clampedY = max(fullScreenFrame.minY, min(fullScreenFrame.maxY - handleH, round(rawY)))
+        return NSRect(x: x, y: clampedY, width: handleW, height: handleH)
+    }
+
+    private func makeEdgeHandlePanel(edge: ScrollingVerticalEdge) -> NSPanel {
+        let frame = edgeHandleFrame(for: selectedScreenRect, edge: edge)
+        let panel = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .screenSaver
+        panel.sharingType = .none
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let handleView = ScrollingCaptureEdgeHandleView(
+            edge: edge,
+            onDragBegan: { [weak self] edge in
+                self?.beginVerticalResize(edge: edge)
+            },
+            onDragChanged: { [weak self] edge, deltaY in
+                self?.updateVerticalResize(edge: edge, deltaY: deltaY)
+            },
+            onDragEnded: { [weak self] edge, deltaY in
+                self?.finishVerticalResize(edge: edge, deltaY: deltaY)
+            }
+        )
+        panel.contentView = handleView
+        panel.orderFrontRegardless()
+        return panel
+    }
+
+    private func setupEdgeHandlePanels() {
+        bottomHandlePanel = makeEdgeHandlePanel(edge: .bottom)
+        topHandlePanel = makeEdgeHandlePanel(edge: .top)
+    }
+
+    private func updateBorderAndHandlePanels(for rect: NSRect) {
+        let pad: CGFloat = 4
+        borderPanel?.setFrame(rect.insetBy(dx: -pad, dy: -pad), display: true, animate: false)
+        bottomHandlePanel?.setFrame(edgeHandleFrame(for: rect, edge: .bottom), display: true, animate: false)
+        topHandlePanel?.setFrame(edgeHandleFrame(for: rect, edge: .top), display: true, animate: false)
     }
 
     private func setupHUDPanel() {
@@ -1948,7 +2714,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
     }
 
     private func handleScrollWheelEvent(_ event: NSEvent) {
-        guard !isFinished else { return }
+        guard !isFinished, !isResizingSelection else { return }
         let loc = Self.eventScreenLocation(event)
         guard selectedScreenRect.contains(loc) else { return }
         let now = clock()
@@ -1995,7 +2761,7 @@ final class ScrollingCaptureSessionController: ObservableObject {
         // Periodic fallback poll (every 0.14s) catches continuous scrolling, inertial momentum, and scrollbar/PageDown movement smoothly
         captureTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self = self, !self.isFinished else { return }
+                guard let self = self, !self.isFinished, !self.isResizingSelection else { return }
                 guard self.clock() - self.lastSampledAt >= 0.09 else { return }
                 self.sampleNextFrameIfChanged()
             }
@@ -2044,118 +2810,12 @@ final class ScrollingCaptureSessionController: ObservableObject {
         globalKeyMonitor = nil
         localKeyMonitor = nil
         borderPanel?.orderOut(nil)
+        bottomHandlePanel?.orderOut(nil)
+        topHandlePanel?.orderOut(nil)
         hudPanel?.orderOut(nil)
         borderPanel = nil
+        bottomHandlePanel = nil
+        topHandlePanel = nil
         hudPanel = nil
-    }
-}
-
-private struct ScrollingCaptureGuideFrameView: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(
-                Color(red: 0.16, green: 0.68, blue: 1.0),
-                style: StrokeStyle(lineWidth: 2.2, dash: [7, 4])
-            )
-            .padding(2)
-    }
-}
-
-private struct ScrollingCaptureHUDView: View {
-    @ObservedObject var controller: ScrollingCaptureSessionController
-    let onDone: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            // Live stitched thumbnail strip
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.black.opacity(0.32))
-                Image(nsImage: controller.previewImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .padding(4)
-            }
-            .frame(width: 74, height: 146)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
-            )
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color(red: 0.20, green: 0.86, blue: 0.48))
-                        .frame(width: 8, height: 8)
-                    Text(L10n.shortcutMenuScrollingCapture)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.primary)
-                }
-
-                Text(
-                    L10n.scrollingCaptureHudStatus(
-                        heightPoints: controller.pointHeight,
-                        slicesCount: controller.slicesCount,
-                        warning: controller.statusWarning
-                    )
-                )
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundColor(controller.statusWarning != nil ? .orange : .secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if !controller.canMonitorGlobalKeys && controller.statusWarning == nil {
-                    Text(L10n.scrollingCapturePermissionHint)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary.opacity(0.85))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 8) {
-                    Button(action: onCancel) {
-                        Text(L10n.scrollingCaptureCancelButton)
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color.primary.opacity(0.10))
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: onDone) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(L10n.scrollingCaptureDoneButton)
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.accentColor)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .frame(width: 368, height: 164)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
-        .padding(6)
     }
 }
